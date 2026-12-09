@@ -32,9 +32,6 @@ type Flux2Provider = keyof typeof FLUX2_EDIT_MODELS;
 function isFlux2Provider(value: string): value is Flux2Provider {
   return value === "flux2" || value === "flux2-turbo";
 }
-const OPENAI_API_KEY = process.env.OPENAI_API_KEY;
-const OPENAI_EDIT_MODEL = "gpt-image-1.5";
-const OPENAI_EDIT_TIMEOUT_MS = 165_000;
 const SPICY_API_BASE = "https://api.spicyapi.ai";
 const SPICY_SEEDREAM_EDIT_MODEL = "bytedance/seedream-5.0-pro/edit";
 const SPICY_POLL_TIMEOUT_MS = 180_000;
@@ -386,78 +383,6 @@ async function callSpicySeedreamEdit(
   return { url, revisedPrompt: "" };
 }
 
-function getOpenAiEditError(status: number, body: string) {
-  let message = body;
-
-  try {
-    const parsed = JSON.parse(body) as { error?: { message?: string; code?: string } };
-    if (parsed.error?.message) {
-      message = parsed.error.message;
-    }
-  } catch {
-    // noop
-  }
-
-  if (status === 403 || /organization|verif/i.test(message)) {
-    return "GPT Image APIの利用には組織の本人確認（Organization Verification）が必要です。OpenAIの管理画面で確認してください。";
-  }
-
-  if (/safety|content_policy/i.test(message)) {
-    return "GPT Image側の安全フィルターで編集できませんでした。表現を弱めて別の内容で試してください。";
-  }
-
-  const redacted = message.replace(/data:image\/[^"'\s]+/g, "[uploaded image]");
-  return `GPT Image編集に失敗しました。(${status}) ${redacted.slice(0, 240)}`;
-}
-
-async function callOpenAiEdit(files: File[], prompt: string, resolution: string): Promise<Buffer> {
-  if (!OPENAI_API_KEY) {
-    throw new Error("OPENAI_API_KEY is not configured");
-  }
-
-  const formData = new FormData();
-  formData.set("model", OPENAI_EDIT_MODEL);
-  formData.set("prompt", prompt);
-  formData.set("size", "auto");
-  formData.set("quality", resolution === "2k" ? "high" : "medium");
-  formData.set("n", "1");
-  formData.set("output_format", "jpeg");
-  for (const file of files) {
-    formData.append("image[]", file);
-  }
-
-  let response: Response;
-  try {
-    response = await fetch("https://api.openai.com/v1/images/edits", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${OPENAI_API_KEY}`,
-      },
-      body: formData,
-      // クライアント側の待ち時間（180秒）より先に切り、JSON のエラーとして返す
-      signal: AbortSignal.timeout(OPENAI_EDIT_TIMEOUT_MS),
-    });
-  } catch (error) {
-    if (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")) {
-      throw new Error("GPT Imageの応答が時間内に返ってきませんでした。少し時間をおいてもう一度お試しください。");
-    }
-    throw error;
-  }
-
-  if (!response.ok) {
-    const text = await response.text();
-    throw new Error(getOpenAiEditError(response.status, text));
-  }
-
-  const data = await response.json();
-  const b64 = data.data?.[0]?.b64_json;
-  if (!b64) {
-    throw new Error("GPT Imageのレスポンスに画像データが含まれていませんでした。");
-  }
-
-  return Buffer.from(b64, "base64");
-}
-
 function encodeHistoryPrompt(input: { kind: "image" | "video"; prompt: string; url: string }) {
   return `${HISTORY_PREFIX}${JSON.stringify(input)}`;
 }
@@ -575,8 +500,8 @@ export async function POST(req: NextRequest) {
     const resolution = String(formData.get("resolution") ?? "1k");
     const providerRaw = String(formData.get("provider") ?? "grok");
     const provider =
-      providerRaw === "openai" ? "openai" :
-      providerRaw === "spicy-seedream" ? "spicy-seedream" :
+      // 旧クライアント互換: 以前ステップ生成が送っていた "openai" も Spicy Seedream として扱う
+      providerRaw === "openai" || providerRaw === "spicy-seedream" ? "spicy-seedream" :
       providerRaw === "qwen" ? "qwen" :
       providerRaw === "seedream" ? "seedream" :
       providerRaw === "flux" ? "flux" :
@@ -603,12 +528,7 @@ export async function POST(req: NextRequest) {
 
     const fullPrompt = `${FACE_PRESERVATION_PROMPT}\n${WATERMARK_REMOVAL_PROMPT}\n\n${prompt}`;
 
-    if (provider === "openai") {
-      const files = [file, ...(file2 instanceof File ? [file2] : [])];
-      const buffer = await callOpenAiEdit(files, fullPrompt, resolution);
-      url = await uploadBufferToStorage(buffer, "image/jpeg", "image");
-      costInfo = { model_id: MODEL_IDS.openaiGptImage15, resolution, input_images: files.length };
-    } else if (provider === "spicy-seedream") {
+    if (provider === "spicy-seedream") {
       const spicyKey = process.env.SPICY_API_KEY;
       if (!spicyKey) {
         return NextResponse.json({ error: "SPICY_API_KEY is not configured" }, { status: 500 });
