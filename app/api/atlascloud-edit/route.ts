@@ -4,6 +4,8 @@ import { createClient, type SupabaseClient, type User } from "@supabase/supabase
 import { createServerSupabaseClient } from "@/lib/supabase-server";
 import { uploadToStorage } from "@/lib/upload-to-storage";
 import { evaluateTabAccess, getRequestIp } from "@/lib/access-control";
+import { MODEL_IDS, buildCostSettings } from "@/lib/generation-cost";
+import { costColumnsFromSettings, insertGenerationHistory } from "@/lib/generation-history-insert";
 
 export const runtime = "nodejs";
 export const maxDuration = 300;
@@ -79,13 +81,14 @@ async function saveHistory(adminClient: SupabaseClient, userId: string, prompt: 
     .maybeSingle();
   if (existing) return;
 
-  await adminClient.from("generation_history").insert({
+  const settings = buildCostSettings("image", { model_id: MODEL_IDS.atlasWan26ImageEdit });
+  await insertGenerationHistory(adminClient, {
     shop_id: shopId,
     prompt: `${HISTORY_PREFIX}${JSON.stringify({ kind: "image", prompt: `Wan-2.6編集: ${prompt}`, url })}`,
     image_urls: [url],
-    settings: { media_type: "image" },
+    settings,
     credits_used: 1,
-  });
+  }, costColumnsFromSettings(settings));
 }
 
 async function pollPrediction(predictionId: string, timeoutMs = 270_000): Promise<string> {

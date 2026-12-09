@@ -3,6 +3,8 @@ import { fal } from "@fal-ai/client";
 import { createClient, type SupabaseClient, type User } from "@supabase/supabase-js";
 import { createServerSupabaseClient } from "@/lib/supabase-server";
 import { uploadToStorage } from "@/lib/upload-to-storage";
+import { MODEL_IDS, buildCostSettings } from "@/lib/generation-cost";
+import { costColumnsFromSettings, insertGenerationHistory } from "@/lib/generation-history-insert";
 
 export const runtime = "nodejs";
 
@@ -89,14 +91,15 @@ export async function POST(req: NextRequest) {
     }
 
     const adminClient = createAdminSupabaseClient();
-    await adminClient.from("generation_history").insert({
+    const settings = buildCostSettings("image", { model_id: MODEL_IDS.falFluxDev });
+    await insertGenerationHistory(adminClient, {
       shop_id: shop.id,
       avatar_id: null,
       prompt: `${HISTORY_PREFIX}${JSON.stringify({ kind: "image", prompt, url: finalUrl })}`,
       image_urls: [finalUrl],
-      settings: { media_type: "image" },
+      settings,
       credits_used: 1,
-    });
+    }, costColumnsFromSettings(settings));
 
     const nextCredits = Math.max(0, Number(shop.credits) - 1);
     await adminClient.from("shops").update({ credits: nextCredits }).eq("id", shop.id);

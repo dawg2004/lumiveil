@@ -4,6 +4,8 @@ import { createClient, type SupabaseClient, type User } from "@supabase/supabase
 import { createServerSupabaseClient } from "@/lib/supabase-server";
 import { uploadToStorage } from "@/lib/upload-to-storage";
 import { evaluateTabAccess, getRequestIp } from "@/lib/access-control";
+import { buildCostSettings, type GenerationCostInfo } from "@/lib/generation-cost";
+import { costColumnsFromSettings, insertGenerationHistory } from "@/lib/generation-history-insert";
 
 export const runtime = "nodejs";
 export const maxDuration = 300;
@@ -102,7 +104,14 @@ async function decrementCredits(adminClient: SupabaseClient, shopId: string, cur
   return nextCredits;
 }
 
-async function saveHistory(adminClient: SupabaseClient, userId: string, label: string, prompt: string, url: string) {
+async function saveHistory(
+  adminClient: SupabaseClient,
+  userId: string,
+  label: string,
+  prompt: string,
+  url: string,
+  costInfo?: GenerationCostInfo
+) {
   const { data: shop } = await adminClient.from("shops").select("id").eq("user_id", userId).maybeSingle();
   const shopId = shop?.id ?? userId;
 
@@ -114,13 +123,16 @@ async function saveHistory(adminClient: SupabaseClient, userId: string, label: s
     .maybeSingle();
   if (existing) return;
 
-  await adminClient.from("generation_history").insert({
+  const settings = costInfo
+    ? buildCostSettings("video", costInfo)
+    : { media_type: "video" };
+  await insertGenerationHistory(adminClient, {
     shop_id: shopId,
     prompt: `${HISTORY_PREFIX}${JSON.stringify({ kind: "video", prompt: `${label}動画: ${prompt}`, url })}`,
     image_urls: [url],
-    settings: { media_type: "video" },
+    settings,
     credits_used: 1,
-  });
+  }, costColumnsFromSettings(settings));
 }
 
 async function pollPrediction(predictionId: string, timeoutMs = 270_000): Promise<string> {
@@ -220,7 +232,11 @@ export async function POST(req: NextRequest) {
     }
 
     const adminClient = createAdminSupabaseClient();
-    await saveHistory(adminClient, user.id, variant.label, prompt, url);
+    await saveHistory(adminClient, user.id, variant.label, prompt, url, {
+      model_id: variant.model,
+      duration_sec: duration,
+      resolution,
+    });
     const credits = await decrementCredits(adminClient, shop.id, currentCredits);
 
     return NextResponse.json({ url, credits });

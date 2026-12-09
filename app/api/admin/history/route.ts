@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import { createServerSupabaseClient } from "@/lib/supabase-server";
 import { ADMIN_PANEL_COOKIE_NAME, isValidAdminPanelSessionToken } from "@/lib/admin-auth";
+import { resolveHistoryCost } from "@/lib/generation-cost";
 
 function getAdminClient() {
   return createClient(
@@ -41,23 +42,49 @@ export async function GET(req: NextRequest) {
       }
     }
 
-    const { data, error } = await getAdminClient()
+    const admin = getAdminClient();
+    const baseColumns = "id, shop_id, avatar_id, prompt, credits_used, created_at, settings";
+    let result: { data: unknown; error: { message: string } | null } = await admin
       .from("generation_history")
-      .select("id, shop_id, avatar_id, prompt, credits_used, created_at")
+      .select(`${baseColumns}, cost_usd, model_id`)
       .order("created_at", { ascending: false })
       .limit(ADMIN_HISTORY_LIMIT);
 
+    // cost_usd / model_id カラムのマイグレーション未実行なら、そのカラム無しで取り直す
+    if (result.error && /cost_usd|model_id/.test(result.error.message)) {
+      (result = await admin
+        .from("generation_history")
+        .select(baseColumns)
+        .order("created_at", { ascending: false })
+        .limit(ADMIN_HISTORY_LIMIT));
+    }
+
+    const { error } = result;
     if (error) {
       throw new Error(error.message);
     }
 
-    const history = (data ?? []).map(item => {
+    const history = ((result.data ?? []) as Array<Record<string, any>>).map(item => {
       const parsed = parseHistoryPrompt(item.prompt);
+      const cost = resolveHistoryCost({
+        prompt: parsed.prompt,
+        settings: item.settings,
+        cost_usd: item.cost_usd,
+        model_id: item.model_id,
+      });
       return {
-        ...item,
+        id: item.id,
+        shop_id: item.shop_id,
+        avatar_id: item.avatar_id,
+        credits_used: item.credits_used,
+        created_at: item.created_at,
         prompt: parsed.prompt,
         generated_image_url: parsed.url,
         media_type: parsed.kind,
+        cost_usd: cost.usd,
+        cost_estimated: cost.estimated,
+        model_id: cost.model_id,
+        model_label: cost.model_label,
       };
     });
 
