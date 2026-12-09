@@ -5,6 +5,8 @@ import { createServerSupabaseClient } from "@/lib/supabase-server";
 import { uploadToStorage } from "@/lib/upload-to-storage";
 import { evaluateTabAccess, getRequestIp } from "@/lib/access-control";
 import { falVideoCredits } from "@/lib/pricing";
+import { MODEL_IDS as COST_MODEL_IDS, buildCostSettings } from "@/lib/generation-cost";
+import { costColumnsFromSettings, insertGenerationHistory } from "@/lib/generation-history-insert";
 
 const FAL_KEY = process.env.FAL_API_KEY!;
 const HISTORY_PREFIX = "LUMIVEIL_HISTORY::";
@@ -76,12 +78,16 @@ async function saveVideoHistory({
   prompt,
   videoUrl,
   creditsUsed,
+  duration,
+  resolution,
 }: {
   userId: string;
   model: string;
   prompt: string;
   videoUrl: string;
   creditsUsed: number;
+  duration?: number;
+  resolution?: string;
 }): Promise<boolean> {
   const adminClient = createAdminSupabaseClient();
   const { data: shop } = await adminClient
@@ -106,14 +112,24 @@ async function saveVideoHistory({
     url: videoUrl,
   });
 
-  const { error } = await adminClient.from("generation_history").insert({
+  const modelId =
+    model === "seedance" ? COST_MODEL_IDS.seedance20FastI2V :
+    model === "grok_v15" ? COST_MODEL_IDS.grokImagineVideoV15 :
+    COST_MODEL_IDS.grokImagineVideo;
+  const settings = buildCostSettings("video", {
+    model_id: modelId,
+    duration_sec: duration ?? null,
+    resolution: resolution ?? null,
+    input_images: 1,
+  });
+  const { error } = await insertGenerationHistory(adminClient, {
     shop_id: shopId,
     avatar_id: null,
     prompt: historyPrompt,
     image_urls: [videoUrl],
-    settings: { media_type: "video" },
+    settings,
     credits_used: creditsUsed,
-  });
+  }, costColumnsFromSettings(settings));
 
   if (error) {
     console.error("video history insert failed", error.message);
@@ -283,6 +299,8 @@ export async function GET(req: NextRequest) {
         prompt,
         videoUrl,
         creditsUsed,
+        duration,
+        resolution,
       });
 
       let credits = Number(shop.credits ?? 0);

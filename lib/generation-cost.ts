@@ -1,0 +1,258 @@
+// 生成1回あたりの API 実費（USD）を計算・表示するための共通ロジック。
+// 管理画面の「生成履歴」で使う。料金は各社の公式ページ（2026-12-09 時点）を参照。
+//
+// 記録方法:
+//   generation_history.settings（jsonb）に cost_usd / model_id / cost_detail を保存する。
+//   専用カラムを追加するマイグレーション（supabase/migrations/20261209_generation_history_cost.sql）を
+//   実行済みなら cost_usd / model_id カラムにも保存する（未実行でも壊れないようフォールバックする）。
+
+export const COST_SCHEMA_VERSION = 1;
+
+export type GenerationCostInfo = {
+  /** 実際に呼び出したモデル ID（例: xai/grok-imagine-image/v2.0/edit） */
+  model_id: string;
+  /** 出力解像度（1k / 2k / 480p / 720p など） */
+  resolution?: string | null;
+  /** 動画の長さ（秒） */
+  duration_sec?: number | null;
+  /** 入力画像の枚数 */
+  input_images?: number | null;
+  /** FLUX.2 系: 出力のメガピクセル数（指定 image_size から計算） */
+  output_megapixels?: number | null;
+  /** API が返した実請求額（あれば最優先） */
+  provider_cost_usd?: number | null;
+  /** 推定値かどうか（公式の仮価格・サイズ不明など） */
+  estimated?: boolean;
+};
+
+export type CostResult = {
+  usd: number | null;
+  estimated: boolean;
+  /** 表示用モデル名 */
+  label: string;
+  note?: string;
+};
+
+export const MODEL_IDS = {
+  grokImagineEditV20: "xai/grok-imagine-image/v2.0/edit",
+  qwenImage2Edit: "fal-ai/qwen-image-2/edit",
+  seedreamV5ProEdit: "bytedance/seedream/v5/pro/edit",
+  fluxKontextMulti: "fal-ai/flux-pro/kontext/multi",
+  flux2Edit: "fal-ai/flux-2/edit",
+  flux2TurboEdit: "fal-ai/flux-2/turbo/edit",
+  spicySeedreamEdit: "bytedance/seedream-5.0-pro/edit",
+  openaiGptImage15: "gpt-image-1.5",
+  atlasWan26ImageEdit: "alibaba/wan-2.6/image-edit",
+  falFaceSwap: "fal-ai/face-swap",
+  falInstantId: "fal-ai/instant-id",
+  falFluxDev: "fal-ai/flux/dev",
+  mosaicLocal: "local/sharp-mosaic",
+  grokImagineVideo: "xai/grok-imagine-video/image-to-video",
+  grokImagineVideoV15: "xai/grok-imagine-video/v1.5/image-to-video",
+  seedance20FastI2V: "bytedance/seedance-2.0/fast/image-to-video",
+  atlasWan22TurboSpicyI2V: "atlascloud/wan-2.2-turbo-spicy/image-to-video",
+  atlasWan26SpicyI2V: "atlascloud/wan-2.6-spicy/image-to-video",
+  atlasWan26FlashI2V: "alibaba/wan-2.6/image-to-video-flash",
+} as const;
+
+const LABELS: Record<string, string> = {
+  [MODEL_IDS.grokImagineEditV20]: "Grok Imagine 2.0 (fal)",
+  [MODEL_IDS.qwenImage2Edit]: "Qwen Image Edit 2.0 (fal)",
+  [MODEL_IDS.seedreamV5ProEdit]: "Seedream 5.0 Pro (fal)",
+  [MODEL_IDS.fluxKontextMulti]: "FLUX.1 Kontext multi (fal)",
+  [MODEL_IDS.flux2Edit]: "FLUX.2 dev (fal)",
+  [MODEL_IDS.flux2TurboEdit]: "FLUX.2 turbo (fal)",
+  [MODEL_IDS.spicySeedreamEdit]: "Spicy Seedream 5.0 Pro",
+  [MODEL_IDS.openaiGptImage15]: "GPT Image 1.5 (OpenAI)",
+  [MODEL_IDS.atlasWan26ImageEdit]: "Wan 2.6 編集 (Atlas Cloud)",
+  [MODEL_IDS.falFaceSwap]: "face-swap (fal)",
+  [MODEL_IDS.falInstantId]: "instant-id (fal)",
+  [MODEL_IDS.falFluxDev]: "FLUX dev (fal)",
+  [MODEL_IDS.mosaicLocal]: "モザイク（サーバー内処理）",
+  [MODEL_IDS.grokImagineVideo]: "Grok 動画 (fal)",
+  [MODEL_IDS.grokImagineVideoV15]: "Grok v1.5 動画 (fal)",
+  [MODEL_IDS.seedance20FastI2V]: "Seedance 2.0 fast 動画 (fal)",
+  [MODEL_IDS.atlasWan22TurboSpicyI2V]: "Wan-2.2 Turbo 動画 (Atlas Cloud)",
+  [MODEL_IDS.atlasWan26SpicyI2V]: "Wan-2.6 動画 (Atlas Cloud)",
+  [MODEL_IDS.atlasWan26FlashI2V]: "Wan-2.6 Flash 動画 (Atlas Cloud)",
+};
+
+export function modelLabel(modelId: string | null | undefined): string {
+  if (!modelId) return "";
+  return LABELS[modelId] ?? modelId;
+}
+
+function round6(value: number) {
+  return Math.round(value * 1e6) / 1e6;
+}
+
+/**
+ * モデルと設定から 1 回分の実費（USD）を計算する。
+ * 料金が不明なものは usd: null（画面では「—」）。
+ */
+export function computeGenerationCost(info: GenerationCostInfo): CostResult {
+  const label = modelLabel(info.model_id);
+  const inputs = Math.max(1, Number(info.input_images ?? 1) || 1);
+  const resolution = (info.resolution ?? "").toLowerCase();
+
+  if (typeof info.provider_cost_usd === "number" && Number.isFinite(info.provider_cost_usd)) {
+    return { usd: round6(info.provider_cost_usd), estimated: Boolean(info.estimated), label, note: "API 返却の請求額" };
+  }
+
+  switch (info.model_id) {
+    // fal: $0.04(low)/$0.06(medium) per image 1K、$0.06(low)/$0.08(medium) per image 2K、+ $0.01 per input image
+    // quality "auto" は編集では medium（fal スキーマの説明より）
+    case MODEL_IDS.grokImagineEditV20: {
+      if (resolution === "2k") return { usd: round6(0.08 + 0.01 * inputs), estimated: false, label };
+      if (resolution === "1.5k") return { usd: null, estimated: false, label, note: "1.5k の料金は公式に記載なし" };
+      return { usd: round6(0.06 + 0.01 * inputs), estimated: false, label };
+    }
+    // fal: $0.035 per image
+    case MODEL_IDS.qwenImage2Edit:
+      return { usd: 0.035, estimated: false, label };
+    // fal: $0.04 per image
+    case MODEL_IDS.fluxKontextMulti:
+      return { usd: 0.04, estimated: false, label };
+    // fal: 仮価格 $0.0675（〜1536x1536）/ $0.135（〜2048x2048）。既定 image_size は auto_2K なので $0.135 と推定。
+    // 追加の入力画像は 1 枚 $0.0045。
+    case MODEL_IDS.seedreamV5ProEdit:
+      return { usd: round6(0.135 + 0.0045 * (inputs - 1)), estimated: true, label, note: "仮価格・既定 auto_2K 前提" };
+    // fal FLUX.2: 入力・出力のメガピクセルごと。入力は 1MP にリサイズ。
+    case MODEL_IDS.flux2Edit:
+    case MODEL_IDS.flux2TurboEdit: {
+      const rate = info.model_id === MODEL_IDS.flux2Edit ? 0.012 : 0.008;
+      const outMp = typeof info.output_megapixels === "number" && info.output_megapixels > 0 ? info.output_megapixels : 1;
+      return {
+        usd: round6(rate * (inputs + outMp)),
+        estimated: Boolean(info.estimated),
+        label,
+      };
+    }
+    // SpicyAPI: 1k $0.036 / 1.5k $0.04 / 2k $0.072 per 枚
+    case MODEL_IDS.spicySeedreamEdit: {
+      if (resolution === "2k") return { usd: 0.072, estimated: false, label };
+      if (resolution === "1.5k") return { usd: 0.04, estimated: false, label };
+      return { usd: 0.036, estimated: false, label };
+    }
+    // Atlas Cloud: $0.021 per image
+    case MODEL_IDS.atlasWan26ImageEdit:
+      return { usd: 0.021, estimated: false, label };
+    // サーバー内の sharp 処理なので外部 API 料金なし
+    case MODEL_IDS.mosaicLocal:
+      return { usd: 0, estimated: false, label };
+    // fal Grok 動画: 480p $0.05/秒、720p $0.07/秒、+ 入力画像 $0.002
+    case MODEL_IDS.grokImagineVideo: {
+      const d = Number(info.duration_sec ?? 0);
+      if (!d) return { usd: null, estimated: false, label, note: "秒数不明" };
+      const rate = resolution === "480p" ? 0.05 : 0.07;
+      return { usd: round6(rate * d + 0.002), estimated: false, label };
+    }
+    // fal Grok v1.5 動画: 480p $0.08/秒、720p $0.14/秒、1080p $0.25/秒
+    case MODEL_IDS.grokImagineVideoV15: {
+      const d = Number(info.duration_sec ?? 0);
+      if (!d) return { usd: null, estimated: false, label, note: "秒数不明" };
+      const rate = resolution === "480p" ? 0.08 : resolution === "1080p" ? 0.25 : 0.14;
+      return { usd: round6(rate * d), estimated: false, label };
+    }
+    // fal Seedance 2.0 fast: 720p $0.2419/秒（トークン課金）。他解像度は不明
+    case MODEL_IDS.seedance20FastI2V: {
+      const d = Number(info.duration_sec ?? 0);
+      if (!d || resolution !== "720p") return { usd: null, estimated: false, label, note: "720p 以外は不明" };
+      return { usd: round6(0.2419 * d), estimated: false, label };
+    }
+    // OpenAI gpt-image-1.5 は 2026-12-01 に停止。トークン課金でサイズ依存のため不明扱い
+    case MODEL_IDS.openaiGptImage15:
+    default:
+      return { usd: null, estimated: false, label, note: "料金不明" };
+  }
+}
+
+/** settings に保存するコスト情報を作る */
+export function buildCostSettings(
+  mediaType: "image" | "video",
+  info: GenerationCostInfo,
+  base: Record<string, unknown> = {}
+): Record<string, unknown> {
+  const cost = computeGenerationCost(info);
+  return {
+    ...base,
+    media_type: mediaType,
+    model_id: info.model_id,
+    cost_usd: cost.usd,
+    cost_estimated: cost.estimated,
+    cost_detail: {
+      v: COST_SCHEMA_VERSION,
+      resolution: info.resolution ?? null,
+      duration_sec: info.duration_sec ?? null,
+      input_images: info.input_images ?? null,
+      output_megapixels: info.output_megapixels ?? null,
+    },
+  };
+}
+
+export type ResolvedHistoryCost = {
+  usd: number | null;
+  estimated: boolean;
+  model_id: string | null;
+  model_label: string;
+};
+
+function toNumberOrNull(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim() !== "" && Number.isFinite(Number(value))) return Number(value);
+  return null;
+}
+
+/**
+ * 履歴 1 件のコストを決める。
+ * 1. 専用カラム cost_usd（マイグレーション後）
+ * 2. settings.cost_usd（生成時に記録）
+ * 3. どちらも無い古い行: プロンプトの接頭辞から機能が一意に分かる場合だけ推定
+ */
+export function resolveHistoryCost(row: {
+  prompt: string | null;
+  settings?: unknown;
+  cost_usd?: unknown;
+  model_id?: unknown;
+}): ResolvedHistoryCost {
+  const settings = row.settings && typeof row.settings === "object" ? (row.settings as Record<string, unknown>) : {};
+  const columnCost = toNumberOrNull(row.cost_usd);
+  const settingsCost = toNumberOrNull(settings.cost_usd);
+  const modelId =
+    (typeof row.model_id === "string" && row.model_id) ||
+    (typeof settings.model_id === "string" && settings.model_id) ||
+    null;
+
+  if (columnCost !== null) {
+    return { usd: columnCost, estimated: Boolean(settings.cost_estimated), model_id: modelId, model_label: modelLabel(modelId) };
+  }
+  if (settingsCost !== null) {
+    return { usd: settingsCost, estimated: Boolean(settings.cost_estimated), model_id: modelId, model_label: modelLabel(modelId) };
+  }
+  // 記録はあるが料金不明（cost_usd: null）の場合
+  if (modelId) {
+    return { usd: null, estimated: false, model_id: modelId, model_label: modelLabel(modelId) };
+  }
+
+  return estimateOldRowCost(row.prompt);
+}
+
+/** 古い行: 履歴のプロンプト接頭辞から機能を判定して推定する */
+export function estimateOldRowCost(prompt: string | null): ResolvedHistoryCost {
+  const text = (prompt ?? "").trim();
+  if (text.startsWith("モザイク加工")) {
+    const cost = computeGenerationCost({ model_id: MODEL_IDS.mosaicLocal });
+    return { usd: cost.usd, estimated: false, model_id: MODEL_IDS.mosaicLocal, model_label: cost.label };
+  }
+  if (text.startsWith("Wan-2.6編集")) {
+    const cost = computeGenerationCost({ model_id: MODEL_IDS.atlasWan26ImageEdit });
+    return { usd: cost.usd, estimated: true, model_id: MODEL_IDS.atlasWan26ImageEdit, model_label: cost.label };
+  }
+  return { usd: null, estimated: false, model_id: null, model_label: "" };
+}
+
+export function formatUsd(usd: number | null | undefined, estimated = false): string {
+  if (usd === null || usd === undefined || !Number.isFinite(usd)) return "—";
+  const digits = usd !== 0 && Math.abs(usd) < 0.01 ? 4 : 3;
+  return `${estimated ? "約" : ""}$${usd.toFixed(digits)}`;
+}

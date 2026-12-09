@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { formatUsd } from "@/lib/generation-cost";
 
 type AdminHistoryItem = {
   id: string;
@@ -11,6 +12,10 @@ type AdminHistoryItem = {
   media_type?: "image" | "video";
   credits_used: number | null;
   created_at: string;
+  cost_usd?: number | null;
+  cost_estimated?: boolean;
+  model_id?: string | null;
+  model_label?: string | null;
 };
 
 type AdminAccount = {
@@ -90,6 +95,23 @@ export default function AdminPage() {
     [items, selectedShopId]
   );
 
+  const costSummary = useMemo(() => {
+    let total = 0;
+    let known = 0;
+    let unknown = 0;
+    let hasEstimate = false;
+    for (const item of filteredItems) {
+      if (typeof item.cost_usd === "number" && Number.isFinite(item.cost_usd)) {
+        total += item.cost_usd;
+        known += 1;
+        if (item.cost_estimated) hasEstimate = true;
+      } else {
+        unknown += 1;
+      }
+    }
+    return { total, known, unknown, hasEstimate };
+  }, [filteredItems]);
+
   return (
     <main style={{ minHeight: "100vh", background: "#071e28", color: "#f0ece4", fontFamily: "var(--font-lumiveil-sans)", padding: 18 }}>
       <div style={{ maxWidth: 1180, margin: "0 auto", display: "flex", flexDirection: "column", gap: 16 }}>
@@ -102,6 +124,16 @@ export default function AdminPage() {
                 ? `${shopEmailMap.get(selectedShopId) ?? selectedShopId} の履歴（${filteredItems.length}件）`
                 : `全ユーザー・最新${limit}件`}
             </p>
+            {!loading && filteredItems.length > 0 && (
+              <p style={{ marginTop: 4, color: "#e8d9a8", fontSize: 13 }}>
+                コスト合計: {costSummary.known > 0 ? formatUsd(costSummary.total, costSummary.hasEstimate) : "—"}
+                {costSummary.unknown > 0 && (
+                  <span style={{ color: "#9ba8ae", fontSize: 11, marginLeft: 6 }}>
+                    （コスト不明 {costSummary.unknown}件を除く）
+                  </span>
+                )}
+              </p>
+            )}
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
             <a href="https://fal.ai/dashboard/billing" target="_blank" rel="noreferrer" style={falLinkStyle}>FALクレジット確認</a>
@@ -185,7 +217,18 @@ export default function AdminPage() {
                     {item.prompt || "プロンプトなし"}
                   </div>
                   <div style={{ color: "#6a6258", fontSize: 10, lineHeight: 1.6, marginTop: 8 }}>
-                    <div>{item.credits_used ?? 1} credit</div>
+                    <div>
+                      {item.credits_used ?? 1} credit
+                      <span
+                        title={item.model_label ? `モデル: ${item.model_label}${item.cost_estimated ? "（推定）" : ""}` : "コスト不明"}
+                        style={{ marginLeft: 6, color: item.cost_usd == null ? "#9a9080" : "#1f5f3a", fontWeight: 600 }}
+                      >
+                        · {formatUsd(item.cost_usd, Boolean(item.cost_estimated))}
+                      </span>
+                    </div>
+                    {item.model_label ? (
+                      <div style={{ fontSize: 9, color: "#8a8274" }}>{item.model_label}{item.cost_estimated ? "・推定" : ""}</div>
+                    ) : null}
                   </div>
                 </div>
               </article>

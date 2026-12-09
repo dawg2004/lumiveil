@@ -4,6 +4,8 @@ import { createClient, type SupabaseClient, type User } from "@supabase/supabase
 import { createServerSupabaseClient } from "@/lib/supabase-server";
 import { evaluateTabAccess, getRequestIp } from "@/lib/access-control";
 import { uploadBufferToStorage } from "@/lib/upload-to-storage";
+import { MODEL_IDS, buildCostSettings } from "@/lib/generation-cost";
+import { costColumnsFromSettings, insertGenerationHistory } from "@/lib/generation-history-insert";
 
 export const runtime = "nodejs";
 
@@ -54,14 +56,15 @@ async function decrementCredits(client: SupabaseClient, shopId: string, currentC
 }
 
 async function saveMosaicHistory(adminClient: SupabaseClient, shopId: string, url: string) {
-  const { error } = await adminClient.from("generation_history").insert({
+  const settings = buildCostSettings("image", { model_id: MODEL_IDS.mosaicLocal });
+  const { error } = await insertGenerationHistory(adminClient, {
     shop_id: shopId,
     avatar_id: null,
     prompt: `${HISTORY_PREFIX}${JSON.stringify({ kind: "image", prompt: "モザイク加工", url })}`,
     image_urls: [url],
-    settings: { media_type: "image" },
+    settings,
     credits_used: 1,
-  });
+  }, costColumnsFromSettings(settings));
   if (error) {
     console.error("mosaic history insert failed", error.message);
   }

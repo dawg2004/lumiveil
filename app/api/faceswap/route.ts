@@ -4,6 +4,8 @@ import { createClient, type SupabaseClient, type User } from "@supabase/supabase
 import { createServerSupabaseClient } from "@/lib/supabase-server";
 import { uploadToStorage } from "@/lib/upload-to-storage";
 import { evaluateTabAccess, getRequestIp } from "@/lib/access-control";
+import { MODEL_IDS, buildCostSettings } from "@/lib/generation-cost";
+import { costColumnsFromSettings, insertGenerationHistory } from "@/lib/generation-history-insert";
 
 export const runtime = "nodejs";
 
@@ -81,14 +83,15 @@ async function saveGenerationHistory(adminClient: SupabaseClient, userId: string
     .maybeSingle();
   if (existing) return;
 
-  await adminClient.from("generation_history").insert({
+  const settings = buildCostSettings("image", { model_id: MODEL_IDS.falFaceSwap, input_images: 2 });
+  await insertGenerationHistory(adminClient, {
     shop_id: shopId,
     avatar_id: null,
     prompt: `${HISTORY_PREFIX}${JSON.stringify({ kind: "image", prompt: "顔ハメ編集", url: generatedUrl })}`,
     image_urls: [generatedUrl],
-    settings: { media_type: "image" },
+    settings,
     credits_used: 1,
-  });
+  }, costColumnsFromSettings(settings));
 }
 
 async function decrementCredits(adminClient: SupabaseClient, shopId: string, currentCredits: number) {

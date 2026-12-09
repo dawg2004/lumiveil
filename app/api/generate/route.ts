@@ -3,6 +3,8 @@ import { generateImage } from "@/lib/fal";
 import { createClient } from "@supabase/supabase-js";
 import { uploadToStorage } from "@/lib/upload-to-storage";
 import { evaluateTabAccess, getRequestIp } from "@/lib/access-control";
+import { MODEL_IDS, buildCostSettings } from "@/lib/generation-cost";
+import { costColumnsFromSettings, insertGenerationHistory } from "@/lib/generation-history-insert";
 
 function getAdminClient() {
   return createClient(
@@ -43,13 +45,15 @@ export async function POST(req: NextRequest) {
       console.error("Storage upload failed, falling back to fal URL:", err);
     }
 
-    await getAdminClient().from("generation_history").insert({
+    const settings = buildCostSettings("image", { model_id: MODEL_IDS.falInstantId });
+    await insertGenerationHistory(getAdminClient(), {
       shop_id: shop?.id ?? user.id,
       avatar_id: avatarId || null,
       prompt: `${HISTORY_PREFIX}${JSON.stringify({ kind: "image", prompt, url: storedUrl })}`,
       image_urls: [storedUrl],
+      settings,
       credits_used: 1,
-    });
+    }, costColumnsFromSettings(settings));
 
     return NextResponse.json({ url: storedUrl });
   } catch (error) {
