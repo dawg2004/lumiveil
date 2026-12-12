@@ -1636,7 +1636,7 @@ export default function Home() {
       case "edit":
         return {
           label: editLoading ? "編集中..." : "画像編集する",
-          credits: editTabCredits(editModel, editModel === "grok" ? editResolution : "2k"),
+          credits: editTabCredits(editModel, editModel === "grok" || editModel === "seedream55" ? editResolution : "2k"),
           disabled: !editFile || !editPrompt.trim() || editLoading,
           onClick: () => void submitEdit(),
         };
