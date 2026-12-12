@@ -7,6 +7,7 @@ import { computeFlux2ImageSize, type Flux2ImageSize } from "@/lib/flux2-image-si
 import { uploadBufferToStorage, uploadToStorage } from "@/lib/upload-to-storage";
 import { evaluateTabAccess, getRequestIp } from "@/lib/access-control";
 import { MODEL_IDS, buildCostSettings, type GenerationCostInfo } from "@/lib/generation-cost";
+import { createSirayTask, fetchSirayOutput, waitForSirayTask } from "@/lib/siray";
 import { costColumnsFromSettings, insertGenerationHistory } from "@/lib/generation-history-insert";
 
 export const runtime = "nodejs";
@@ -32,9 +33,33 @@ type Flux2Provider = keyof typeof FLUX2_EDIT_MODELS;
 function isFlux2Provider(value: string): value is Flux2Provider {
   return value === "flux2" || value === "flux2-turbo";
 }
-const SPICY_API_BASE = "https://api.spicyapi.ai";
-const SPICY_SEEDREAM_EDIT_MODEL = "bytedance/seedream-5.0-pro/edit";
-const SPICY_POLL_TIMEOUT_MS = 180_000;
+// Siray（siray.ai）の Seedream 5.0 Pro i2i Spicy。API の詳細は lib/siray.ts を参照。
+const SIRAY_SEEDREAM_MODEL = "bytedance/seedream-5.0-pro-i2i-spicy";
+const SIRAY_POLL_TIMEOUT_MS = 180_000;
+// Siray の Seedream は size が固定リスト（aspect_ratio: auto が無い）なので、入力画像の縦横比に一番近いサイズを選ぶ。
+// 1k 階層は $0.045、2k 階層は $0.09（公式料金表より）。
+const SIRAY_SEEDREAM_SIZES: Record<"1k" | "2k", Array<{ size: string; width: number; height: number }>> = {
+  "1k": [
+    { size: "1024x1024", width: 1024, height: 1024 },
+    { size: "1152x864", width: 1152, height: 864 },
+    { size: "864x1152", width: 864, height: 1152 },
+    { size: "1424x800", width: 1424, height: 800 },
+    { size: "800x1424", width: 800, height: 1424 },
+    { size: "1248x832", width: 1248, height: 832 },
+    { size: "832x1248", width: 832, height: 1248 },
+    { size: "1568x672", width: 1568, height: 672 },
+  ],
+  "2k": [
+    { size: "2048x2048", width: 2048, height: 2048 },
+    { size: "2368x1776", width: 2368, height: 1776 },
+    { size: "1776x2368", width: 1776, height: 2368 },
+    { size: "2816x1584", width: 2816, height: 1584 },
+    { size: "1584x2816", width: 1584, height: 2816 },
+    { size: "2496x1664", width: 2496, height: 1664 },
+    { size: "1664x2496", width: 1664, height: 2496 },
+    { size: "3136x1344", width: 3136, height: 1344 },
+  ],
+};
 const HISTORY_PREFIX = "LUMIVEIL_HISTORY::";
 const FACE_PRESERVATION_PROMPT =
   "Identity lock: preserve the exact same person from the input image. Keep the face, facial structure, eyes, nose, mouth, jawline, expression, hairstyle, hairline, skin tone, age, and body proportions unchanged. Do not beautify, replace, redraw, stylize, retouch, or reinterpret the face. Edit only the requested non-identity details and keep the image photorealistic.";
@@ -174,48 +199,6 @@ async function callFalEditModel(
   return { url, revisedPrompt: data.revised_prompt ?? "" };
 }
 
-type SpicyTaskAsset = {
-  url?: string;
-  unavailable?: boolean;
-};
-
-type SpicyTaskData = {
-  taskId?: string;
-  state?: string;
-  errorCode?: string;
-  errorMessage?: string;
-  output?: {
-    assets?: SpicyTaskAsset[];
-  };
-};
-
-type SpicyEnvelope = {
-  code?: number;
-  msg?: string;
-  request_id?: string;
-  data?: SpicyTaskData;
-};
-
-function getSpicyErrorMessage(status: number, body: string, fallback: string) {
-  let message = fallback;
-
-  try {
-    const parsed = JSON.parse(body) as SpicyEnvelope;
-    if (parsed.data?.errorMessage) {
-      message = parsed.data.errorMessage;
-    } else if (parsed.msg && parsed.msg !== "success") {
-      message = parsed.msg;
-    }
-  } catch {
-    if (body.trim()) {
-      message = body;
-    }
-  }
-
-  const redacted = message.replace(/data:image\/[^"'\s]+/g, "[uploaded image]");
-  return `Spicy編集に失敗しました。(${status}) ${redacted.slice(0, 240)}`;
-}
-
 async function isMostlyBlackImage(buffer: Buffer): Promise<boolean> {
   try {
     const { data, info } = await sharp(buffer)
@@ -240,7 +223,7 @@ async function isMostlyBlackImage(buffer: Buffer): Promise<boolean> {
   }
 }
 
-async function uploadFilesForSpicy(files: File[]): Promise<string[]> {
+async function uploadFilesForSiray(files: File[]): Promise<string[]> {
   const urls: string[] = [];
   for (const file of files) {
     const buffer = Buffer.from(await file.arrayBuffer());
@@ -250,120 +233,56 @@ async function uploadFilesForSpicy(files: File[]): Promise<string[]> {
   return urls;
 }
 
-async function readSpicyTask(apiKey: string, taskId: string): Promise<{ data: SpicyTaskData; retryAfterMs?: number }> {
-  const response = await fetch(
-    `${SPICY_API_BASE}/api/v1/jobs/recordInfo?taskId=${encodeURIComponent(taskId)}`,
-    { headers: { Authorization: `Bearer ${apiKey}` } }
-  );
-  const text = await response.text();
-
-  if (response.status === 429) {
-    const retryAfter = Number(response.headers.get("retry-after") ?? "2");
-    return { data: {}, retryAfterMs: Math.max(1, retryAfter) * 1000 };
+// 入力画像（1 枚目）の縦横比に最も近い Siray の固定サイズを選ぶ。取得できなければ正方形。
+async function pickSirayImageSize(file: File, resolution: "1k" | "2k"): Promise<string> {
+  const candidates = SIRAY_SEEDREAM_SIZES[resolution];
+  try {
+    const meta = await sharp(Buffer.from(await file.arrayBuffer())).metadata();
+    let width = meta.width ?? 0;
+    let height = meta.height ?? 0;
+    // EXIF の向きが 90 度回転系なら縦横を入れ替える
+    if ((meta.orientation ?? 1) >= 5) [width, height] = [height, width];
+    if (width > 0 && height > 0) {
+      const target = Math.log(width / height);
+      let best = candidates[0];
+      let bestDiff = Infinity;
+      for (const candidate of candidates) {
+        const diff = Math.abs(Math.log(candidate.width / candidate.height) - target);
+        if (diff < bestDiff) {
+          best = candidate;
+          bestDiff = diff;
+        }
+      }
+      return best.size;
+    }
+  } catch (error) {
+    console.error("Siray size detection failed", getErrorMessage(error));
   }
-
-  if (!response.ok) {
-    throw new Error(getSpicyErrorMessage(response.status, text, "タスクの確認に失敗しました。"));
-  }
-
-  const parsed = JSON.parse(text) as SpicyEnvelope;
-  if (!parsed.data) {
-    throw new Error(getSpicyErrorMessage(response.status, text, "タスク情報を取得できませんでした。"));
-  }
-  return { data: parsed.data };
+  return candidates[0].size;
 }
 
-async function waitForSpicyTask(apiKey: string, created: SpicyTaskData): Promise<SpicyTaskData> {
-  const taskId = created.taskId;
-  if (!taskId) {
-    throw new Error("Spicy編集に失敗しました。taskId が返りませんでした。");
-  }
-
-  const started = Date.now();
-  let wait = 2000;
-  let current = created;
-
-  while (current.state === "queued" || current.state === "running") {
-    if (Date.now() - started > SPICY_POLL_TIMEOUT_MS) {
-      throw new Error("Spicy編集が時間内に完了しませんでした。しばらくしてから再度お試しください。");
-    }
-
-    await new Promise((resolve) => setTimeout(resolve, wait));
-    wait = Math.min(wait * 1.5, 15_000);
-
-    const result = await readSpicyTask(apiKey, taskId);
-    if (result.retryAfterMs) {
-      wait = result.retryAfterMs;
-      continue;
-    }
-    current = result.data;
-  }
-
-  return current;
-}
-
-async function callSpicySeedreamEdit(
+async function callSiraySeedreamEdit(
   apiKey: string,
   files: File[],
   prompt: string,
   resolution: string
 ): Promise<{ url: string; revisedPrompt: string }> {
-  const imageUrls = await uploadFilesForSpicy(files);
-  const spicyResolution = resolution === "2k" ? "2k" : "1k";
+  const tier: "1k" | "2k" = resolution === "2k" ? "2k" : "1k";
+  const imageUrls = await uploadFilesForSiray(files);
+  const size = await pickSirayImageSize(files[0], tier);
 
-  const response = await fetch(`${SPICY_API_BASE}/api/v1/jobs/createTask`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      "Content-Type": "application/json",
-      "Idempotency-Key": crypto.randomUUID(),
-    },
-    body: JSON.stringify({
-      model: SPICY_SEEDREAM_EDIT_MODEL,
-      input: {
-        prompt,
-        image_urls: imageUrls,
-        aspect_ratio: "auto",
-        background: "opaque",
-        output_format: "jpeg",
-        resolution: spicyResolution,
-      },
-    }),
+  const taskId = await createSirayTask(apiKey, "image", {
+    model: SIRAY_SEEDREAM_MODEL,
+    prompt,
+    images: imageUrls,
+    size,
+    output_format: "jpg",
   });
+  const resultUrl = await waitForSirayTask(apiKey, "image", taskId, { timeoutMs: SIRAY_POLL_TIMEOUT_MS });
 
-  const text = await response.text();
-  let parsed: SpicyEnvelope;
-  try {
-    parsed = JSON.parse(text) as SpicyEnvelope;
-  } catch {
-    throw new Error(getSpicyErrorMessage(response.status, text, "タスクの作成に失敗しました。"));
-  }
-
-  if (response.status !== 202 && response.status !== 200) {
-    throw new Error(getSpicyErrorMessage(response.status, text, parsed.msg ?? "タスクの作成に失敗しました。"));
-  }
-  if (!parsed.data?.taskId) {
-    throw new Error(getSpicyErrorMessage(response.status, text, "taskId が返りませんでした。"));
-  }
-
-  const task = await waitForSpicyTask(apiKey, parsed.data);
-  if (task.state !== "succeeded") {
-    const detail = [task.errorCode, task.errorMessage].filter(Boolean).join(": ");
-    throw new Error(
-      detail
-        ? `Spicy編集に失敗しました。(${task.state}) ${detail}`
-        : `Spicy編集に失敗しました。(${task.state ?? "unknown"})`
-    );
-  }
-
-  const resultUrl = task.output?.assets?.find((asset) => asset.url && !asset.unavailable)?.url;
-  if (!resultUrl) {
-    throw new Error("Spicy編集の結果画像URLを取得できませんでした。");
-  }
-
-  const resultResponse = await fetch(resultUrl);
+  const resultResponse = await fetchSirayOutput(resultUrl, apiKey);
   if (!resultResponse.ok) {
-    throw new Error(`Spicy編集の結果画像の取得に失敗しました。(${resultResponse.status})`);
+    throw new Error("Spicy編集の結果画像の取得に失敗しました。(" + resultResponse.status + ")");
   }
 
   const resultBuffer = Buffer.from(await resultResponse.arrayBuffer());
@@ -376,7 +295,7 @@ async function callSpicySeedreamEdit(
   try {
     url = await uploadBufferToStorage(resultBuffer, contentType, "image");
   } catch (err) {
-    console.error("Spicy edit storage upload failed, using Spicy URL:", err);
+    console.error("Siray edit storage upload failed, using Siray URL:", err);
     url = resultUrl;
   }
 
@@ -500,8 +419,8 @@ export async function POST(req: NextRequest) {
     const resolution = String(formData.get("resolution") ?? "1k");
     const providerRaw = String(formData.get("provider") ?? "grok");
     const provider =
-      // 旧クライアント互換: 以前ステップ生成が送っていた "openai" も Spicy Seedream として扱う
-      providerRaw === "openai" || providerRaw === "spicy-seedream" ? "spicy-seedream" :
+      // 旧クライアント互換: 以前ステップ生成が送っていた "openai" / "spicy-seedream"（SpicyAPI 時代の名前）も Siray Seedream として扱う
+      providerRaw === "openai" || providerRaw === "spicy-seedream" || providerRaw === "siray-seedream" ? "siray-seedream" :
       providerRaw === "qwen" ? "qwen" :
       providerRaw === "seedream" ? "seedream" :
       providerRaw === "flux" ? "flux" :
@@ -528,18 +447,19 @@ export async function POST(req: NextRequest) {
 
     const fullPrompt = `${FACE_PRESERVATION_PROMPT}\n${WATERMARK_REMOVAL_PROMPT}\n\n${prompt}`;
 
-    if (provider === "spicy-seedream") {
-      const spicyKey = process.env.SPICY_API_KEY;
-      if (!spicyKey) {
-        return NextResponse.json({ error: "SPICY_API_KEY is not configured" }, { status: 500 });
+    if (provider === "siray-seedream") {
+      // API キーは環境変数から取得する（コードに直書きしない）
+      const SIRAY_KEY = process.env.SIRAY_API_KEY;
+      if (!SIRAY_KEY) {
+        return NextResponse.json({ error: "SIRAY_API_KEY is not configured" }, { status: 500 });
       }
 
       const files = [file, ...(file2 instanceof File ? [file2] : [])];
-      const result = await callSpicySeedreamEdit(spicyKey, files, fullPrompt, resolution);
+      const result = await callSiraySeedreamEdit(SIRAY_KEY, files, fullPrompt, resolution);
       url = result.url;
       revisedPrompt = result.revisedPrompt;
       costInfo = {
-        model_id: MODEL_IDS.spicySeedreamEdit,
+        model_id: MODEL_IDS.sirayWanSeedream5I2I,
         resolution: resolution === "2k" ? "2k" : "1k",
         input_images: files.length,
       };

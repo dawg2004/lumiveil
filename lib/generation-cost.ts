@@ -40,7 +40,10 @@ export const MODEL_IDS = {
   fluxKontextMulti: "fal-ai/flux-pro/kontext/multi",
   flux2Edit: "fal-ai/flux-2/edit",
   flux2TurboEdit: "fal-ai/flux-2/turbo/edit",
+  /** 旧 SpicyAPI 経由（2026-12-09〜移行前）。履歴の表示・料金計算のために残す */
   spicySeedreamEdit: "bytedance/seedream-5.0-pro/edit",
+  /** Siray（siray.ai）経由の Seedream 5.0 Pro i2i Spicy */
+  sirayWanSeedream5I2I: "bytedance/seedream-5.0-pro-i2i-spicy",
   openaiGptImage15: "gpt-image-1.5",
   atlasWan26ImageEdit: "alibaba/wan-2.6/image-edit",
   falFaceSwap: "fal-ai/face-swap",
@@ -50,6 +53,8 @@ export const MODEL_IDS = {
   grokImagineVideo: "xai/grok-imagine-video/image-to-video",
   grokImagineVideoV15: "xai/grok-imagine-video/v1.5/image-to-video",
   seedance20FastI2V: "bytedance/seedance-2.0/fast/image-to-video",
+  /** Siray（siray.ai）経由の Wan 3.0 ref2v Spicy（参照画像 → 動画） */
+  sirayWan30Ref2V: "alibaba/wan-3.0-ref2v-spicy",
   atlasWan22TurboSpicyI2V: "atlascloud/wan-2.2-turbo-spicy/image-to-video",
   atlasWan26SpicyI2V: "atlascloud/wan-2.6-spicy/image-to-video",
   atlasWan26FlashI2V: "alibaba/wan-2.6/image-to-video-flash",
@@ -62,7 +67,8 @@ const LABELS: Record<string, string> = {
   [MODEL_IDS.fluxKontextMulti]: "FLUX.1 Kontext multi (fal)",
   [MODEL_IDS.flux2Edit]: "FLUX.2 dev (fal)",
   [MODEL_IDS.flux2TurboEdit]: "FLUX.2 turbo (fal)",
-  [MODEL_IDS.spicySeedreamEdit]: "Spicy Seedream 5.0 Pro",
+  [MODEL_IDS.spicySeedreamEdit]: "Spicy Seedream 5.0 Pro (SpicyAPI・旧)",
+  [MODEL_IDS.sirayWanSeedream5I2I]: "Spicy Seedream 5.0 Pro (Siray)",
   [MODEL_IDS.openaiGptImage15]: "GPT Image 1.5 (OpenAI)",
   [MODEL_IDS.atlasWan26ImageEdit]: "Wan 2.6 編集 (Atlas Cloud)",
   [MODEL_IDS.falFaceSwap]: "face-swap (fal)",
@@ -72,6 +78,7 @@ const LABELS: Record<string, string> = {
   [MODEL_IDS.grokImagineVideo]: "Grok 動画 (fal)",
   [MODEL_IDS.grokImagineVideoV15]: "Grok v1.5 動画 (fal)",
   [MODEL_IDS.seedance20FastI2V]: "Seedance 2.0 fast 動画 (fal)",
+  [MODEL_IDS.sirayWan30Ref2V]: "Wan-3.0 ref2v 動画 (Siray)",
   [MODEL_IDS.atlasWan22TurboSpicyI2V]: "Wan-2.2 Turbo 動画 (Atlas Cloud)",
   [MODEL_IDS.atlasWan26SpicyI2V]: "Wan-2.6 動画 (Atlas Cloud)",
   [MODEL_IDS.atlasWan26FlashI2V]: "Wan-2.6 Flash 動画 (Atlas Cloud)",
@@ -128,7 +135,21 @@ export function computeGenerationCost(info: GenerationCostInfo): CostResult {
         label,
       };
     }
-    // SpicyAPI: 1k $0.036 / 1.5k $0.04 / 2k $0.072 per 枚
+    // Siray Seedream 5.0 Pro i2i Spicy: 1k 階層 $0.045 / 2k 階層 $0.09 per 枚、2 枚目以降の入力画像は 1 枚 $0.003
+    case MODEL_IDS.sirayWanSeedream5I2I: {
+      const base = resolution === "2k" ? 0.09 : 0.045;
+      return { usd: round6(base + 0.003 * (inputs - 1)), estimated: false, label };
+    }
+    // Siray Wan 3.0 ref2v Spicy: 秒単価 480p $0.045 / 720p $0.09 / 1080p $0.18（入力動画なし）。
+    // 公式の料金表に「$0.067/$0.134/$0.269（定価？）」と「$0.045/$0.09/$0.18」の 2 系統が併記されているため、
+    // 表の見出しの $0.045/秒 側を採用し、推定扱い（画面では「約」）にする。
+    case MODEL_IDS.sirayWan30Ref2V: {
+      const d = Number(info.duration_sec ?? 0);
+      if (!d) return { usd: null, estimated: false, label, note: "秒数不明" };
+      const rate = resolution === "1080p" ? 0.18 : resolution === "720p" ? 0.09 : 0.045;
+      return { usd: round6(rate * d), estimated: true, label, note: "公式料金表の併記価格のうち低い方で推定" };
+    }
+    // SpicyAPI（旧）: 1k $0.036 / 1.5k $0.04 / 2k $0.072 per 枚
     case MODEL_IDS.spicySeedreamEdit: {
       if (resolution === "2k") return { usd: 0.072, estimated: false, label };
       if (resolution === "1.5k") return { usd: 0.04, estimated: false, label };
