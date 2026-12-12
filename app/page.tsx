@@ -18,12 +18,14 @@ type TabId = "generate" | "avatar" | "mosaic" | "edit" | "faceswap" | "video" | 
 type MosaicBox = { x: number; y: number; width: number; height: number };
 type ImageSize = { width: number; height: number };
 type MosaicMode = "blur" | "gaussian" | "simple";
-type VideoModel = "grok" | "grok_v15" | "seedance" | "atlas_turbo" | "atlas_wan26" | "atlas_wan26_flash";
+type VideoModel = "grok" | "grok_v15" | "seedance" | "atlas_turbo" | "atlas_wan26" | "atlas_wan26_flash" | "siray_wan30";
 
-const ATLAS_VIDEO_VARIANTS: Partial<Record<VideoModel, { variant: string; label: string }>> = {
-  atlas_turbo: { variant: "turbo", label: "Wan-2.2 Turbo" },
-  atlas_wan26: { variant: "wan26", label: "Wan-2.6" },
-  atlas_wan26_flash: { variant: "wan26_flash", label: "Wan-2.6 Flash" },
+// 非同期 API 経由の動画モデル（Atlas Cloud / Siray）。endpoint はそれぞれの API ルート。
+const ATLAS_VIDEO_VARIANTS: Partial<Record<VideoModel, { variant: string; label: string; endpoint: string }>> = {
+  atlas_turbo: { variant: "turbo", label: "Wan-2.2 Turbo", endpoint: "/api/atlascloud-video" },
+  atlas_wan26: { variant: "wan26", label: "Wan-2.6", endpoint: "/api/atlascloud-video" },
+  atlas_wan26_flash: { variant: "wan26_flash", label: "Wan-2.6 Flash", endpoint: "/api/atlascloud-video" },
+  siray_wan30: { variant: "wan30_ref2v", label: "Wan-3.0", endpoint: "/api/siray-video" },
 };
 
 const HEAD_SWAP_PROMPT =
@@ -1245,7 +1247,7 @@ export default function Home() {
 
     const atlasVariant = ATLAS_VIDEO_VARIANTS[videoModel];
     if (atlasVariant) {
-      const { variant, label } = atlasVariant;
+      const { variant, label, endpoint } = atlasVariant;
       setVideoStatus(`${label} で生成中... (最大5分かかる場合があります)`);
       try {
         const formData = new FormData();
@@ -1256,7 +1258,7 @@ export default function Home() {
         formData.append("variant", variant);
         const token = await getAuthToken();
         const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
-        const res = await fetch("/api/atlascloud-video", { method: "POST", headers, body: formData });
+        const res = await fetch(endpoint, { method: "POST", headers, body: formData });
         const data = await parseJsonResponse(res);
         if (!res.ok || data.error) throw new Error(data.error ?? `${label}動画生成に失敗しました`);
         setVideoResult(data.url);
@@ -3727,7 +3729,7 @@ export default function Home() {
                 <div style={panelStyle}>
                   <div style={sectionLabelStyle}>モデル</div>
                   <div style={buttonRowStyle}>
-                    {(["grok", "grok_v15", "seedance", "atlas_turbo", "atlas_wan26", "atlas_wan26_flash"] as VideoModel[]).map(id => (
+                    {(["grok", "grok_v15", "seedance", "atlas_turbo", "atlas_wan26", "atlas_wan26_flash", "siray_wan30"] as VideoModel[]).map(id => (
                       <button
                         key={id}
                         onClick={() => {
@@ -3738,7 +3740,7 @@ export default function Home() {
                           if (id === "atlas_turbo" && videoDuration !== 5 && videoDuration !== 8) setVideoDuration(5);
                           if (id !== "atlas_turbo" && videoDuration === 8) setVideoDuration(5);
                           // atlas_turbo以外は1080p非対応なので選択中なら720pに戻す
-                          if (id !== "atlas_turbo" && videoResolution === "1080p") setVideoResolution("720p");
+                          if (id !== "atlas_turbo" && id !== "siray_wan30" && videoResolution === "1080p") setVideoResolution("720p");
                           // atlas_wan26系は480p非対応なので選択中なら720pに戻す
                           if ((id === "atlas_wan26" || id === "atlas_wan26_flash") && videoResolution === "480p") setVideoResolution("720p");
                           // atlas_wan26以外は1080p-sr/1440p-sr非対応なので選択中なら720pに戻す
@@ -3748,7 +3750,7 @@ export default function Home() {
                         }}
                         style={choiceButtonStyle(videoModel === id)}
                       >
-                        {id === "grok" ? "Grok" : id === "grok_v15" ? "Grok v1.5" : id === "seedance" ? "Seedance 2" : id === "atlas_turbo" ? "Wan-2.2 Turbo" : id === "atlas_wan26" ? "Wan-2.6" : "Wan-2.6 Flash"}
+                        {id === "grok" ? "Grok" : id === "grok_v15" ? "Grok v1.5" : id === "seedance" ? "Seedance 2" : id === "atlas_turbo" ? "Wan-2.2 Turbo" : id === "atlas_wan26" ? "Wan-2.6" : id === "siray_wan30" ? "Wan-3.0" : "Wan-2.6 Flash"}
                       </button>
                     ))}
                   </div>
@@ -3761,6 +3763,8 @@ export default function Home() {
                           ? "ByteDance Seedance 2.0 Fast — 音声付き生成"
                           : videoModel === "atlas_turbo"
                             ? "AtlasCloud Wan-2.2 Turbo — rCM高速化 · 480p/720p/1080p対応"
+                            : videoModel === "siray_wan30"
+                              ? "Siray Wan-3.0 ref2v — 参照画像から動画生成 · 480p/720p/1080p対応"
                             : videoModel === "atlas_wan26_flash"
                               ? "AtlasCloud Wan-2.6 Flash — 高速・低コスト · マルチカメラ演出対応 · 720p/1080p対応"
                               : "AtlasCloud Wan-2.6 — 表現力の高いモーション · 720p/1080p/1080p-sr/1440p-sr対応"}
@@ -3854,6 +3858,8 @@ export default function Home() {
                         ? ["720p", "1080p", "1080p-sr", "1440p-sr"]
                         : videoModel === "atlas_wan26_flash"
                           ? ["720p", "1080p"]
+                          : videoModel === "siray_wan30"
+                            ? ["480p", "720p", "1080p"]
                           : ["480p", "720p"]
                     ).map(r => (
                       <button key={r} onClick={() => setVideoResolution(r)} style={choiceButtonStyle(videoResolution === r)}>

@@ -28,7 +28,7 @@ import type { AppStep, ChatResponse, ToolType } from "@/types/chat";
 type Flux2Quality = "dev" | "turbo";
 const FLUX2_QUALITY_STORAGE_KEY = "lumiveil.step.flux2Quality";
 // Spicy（Seedream 5.0 Pro）はポーリングで結果を待つため、クライアント側の待ち時間を長めにする（サーバー maxDuration は 300 秒）
-const SPICY_CLIENT_TIMEOUT_MS = 210_000;
+const SIRAY_CLIENT_TIMEOUT_MS = 210_000;
 
 type HistoryEntry = {
   id: string;
@@ -441,7 +441,7 @@ export default function StepGenerationFlow({
     file: File,
     prompt: string,
     file2?: File,
-    provider: "flux2" | "flux2-turbo" | "spicy-seedream" = "spicy-seedream"
+    provider: "flux2" | "flux2-turbo" | "siray-seedream" = "siray-seedream"
   ) {
     // Vercel の本文上限（約 4.5MB）を超えないよう、送信前に圧縮する。
     // 特にモザイク結果はフル解像度 PNG なので、そのままだと必ず超える。
@@ -659,7 +659,7 @@ export default function StepGenerationFlow({
 
     try {
       await postChat({ event: "confirm_go" });
-      const url = await runEditRequest(await buildEditFormData(sourceFile, BEAUTY_PROMPTS[beautyMode]), TEXT.processBeauty, SPICY_CLIENT_TIMEOUT_MS);
+      const url = await runEditRequest(await buildEditFormData(sourceFile, BEAUTY_PROMPTS[beautyMode]), TEXT.processBeauty, SIRAY_CLIENT_TIMEOUT_MS);
       await completeStep(url);
     } catch (error) {
       handleRunFailure(error);
@@ -681,7 +681,7 @@ export default function StepGenerationFlow({
       const url = await runEditRequest(
         await buildEditFormData(sourceFile, BRIGHTNESS_PROMPTS[brightnessMode]),
         TEXT.processBrightness,
-        SPICY_CLIENT_TIMEOUT_MS
+        SIRAY_CLIENT_TIMEOUT_MS
       );
       await completeStep(url);
     } catch (error) {
@@ -701,7 +701,7 @@ export default function StepGenerationFlow({
 
     try {
       await postChat({ event: "confirm_go" });
-      const url = await runEditRequest(await buildEditFormData(sourceFile, POSE_PROMPTS[poseMode]), TEXT.processPose, SPICY_CLIENT_TIMEOUT_MS);
+      const url = await runEditRequest(await buildEditFormData(sourceFile, POSE_PROMPTS[poseMode]), TEXT.processPose, SIRAY_CLIENT_TIMEOUT_MS);
       await completeStep(url);
     } catch (error) {
       handleRunFailure(error);
@@ -726,7 +726,7 @@ export default function StepGenerationFlow({
 
     try {
       await postChat({ event: "confirm_go" });
-      const url = await runEditRequest(await buildEditFormData(sourceFile, trimmedPrompt), TEXT.processCustom, SPICY_CLIENT_TIMEOUT_MS);
+      const url = await runEditRequest(await buildEditFormData(sourceFile, trimmedPrompt), TEXT.processCustom, SIRAY_CLIENT_TIMEOUT_MS);
       await completeStep(url);
     } catch (error) {
       handleRunFailure(error);
@@ -752,9 +752,9 @@ export default function StepGenerationFlow({
     try {
       await postChat({ event: "confirm_go" });
       const url = await runEditRequest(
-        await buildEditFormData(sourceFile, trimmedPrompt, undefined, "spicy-seedream"),
+        await buildEditFormData(sourceFile, trimmedPrompt, undefined, "siray-seedream"),
         TEXT.processSpicy,
-        SPICY_CLIENT_TIMEOUT_MS
+        SIRAY_CLIENT_TIMEOUT_MS
       );
       await completeStep(url);
     } catch (error) {
