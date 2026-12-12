@@ -23,6 +23,8 @@ function toGrokImagineV20Resolution(resolution: string): "1k" | "1.5k" | "2k" {
 }
 const QWEN_EDIT_MODEL = "fal-ai/qwen-image-2/edit";
 const SEEDREAM_EDIT_MODEL = "bytedance/seedream/v5/pro/edit";
+// fal の Seedream 5.5 Edit（画像編集タブの新しい選択肢）。画像編集タブの他の fal モデルと同じく FAL_API_KEY を使う。
+const SEEDREAM_55_EDIT_MODEL = MODEL_IDS.seedreamV55Edit;
 const FLUX_KONTEXT_EDIT_MODEL = "fal-ai/flux-pro/kontext/multi";
 // ステップ生成の背景変更・背景合成用。クライアントからは provider 名だけ受け取り、モデル ID はここで固定する。
 const FLUX2_EDIT_MODELS = {
@@ -437,6 +439,7 @@ export async function POST(req: NextRequest) {
       providerRaw === "openai" || providerRaw === "spicy-seedream" || providerRaw === "siray-seedream" ? "siray-seedream" :
       providerRaw === "qwen" ? "qwen" :
       providerRaw === "seedream" ? "seedream" :
+      providerRaw === "seedream55" ? "seedream55" :
       providerRaw === "flux" ? "flux" :
       isFlux2Provider(providerRaw) ? providerRaw :
       "grok";
@@ -507,6 +510,12 @@ export async function POST(req: NextRequest) {
         costInfo = { model_id: MODEL_IDS.qwenImage2Edit, input_images: inputCount };
       } else if (provider === "seedream") {
         costInfo = { model_id: MODEL_IDS.seedreamV5ProEdit, input_images: inputCount };
+      } else if (provider === "seedream55") {
+        costInfo = {
+          model_id: MODEL_IDS.seedreamV55Edit,
+          resolution: resolution === "2k" ? "2k" : "1k",
+          input_images: inputCount,
+        };
       } else if (isFlux2Provider(provider)) {
         // 出力サイズ未指定のときは fal の既定（turbo は square_hd = 1024x1024）= 1MP とみなす
         const outputMegapixels = flux2ImageSize
@@ -550,6 +559,14 @@ export async function POST(req: NextRequest) {
         : provider === "seedream"
         ? await callFalEditModel(SEEDREAM_EDIT_MODEL, "Seedream", imageUrls, fullPrompt, {
             num_images: 1,
+            enable_safety_checker: false,
+          })
+        : provider === "seedream55"
+        ? await callFalEditModel(SEEDREAM_55_EDIT_MODEL, "Seedream 5.5", imageUrls, fullPrompt, {
+            num_images: 1,
+            // 画面の解像度（1k / 2k）を反映する。入力画像と同じ縦横比で出力される。
+            image_size: resolution === "2k" ? "auto_2K" : "auto_1K",
+            output_format: "jpeg",
             enable_safety_checker: false,
           })
         : isFlux2Provider(provider)

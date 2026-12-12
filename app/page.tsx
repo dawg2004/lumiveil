@@ -32,7 +32,7 @@ const HEAD_SWAP_PROMPT =
   "Composite these two photos into a single photorealistic image. Keep the body, pose, clothing, and background from the FIRST image exactly as they are. Replace everything from the neck up — head, hairstyle, hair color, and facial features — with the head from the SECOND image. Match the skin tone, lighting direction, color grading, and camera angle so the new head attaches naturally and seamlessly to the first image's neck and body. Do not change the body, clothing, pose, or background from the first image, and do not include anything from the second image other than the head and hairstyle.";
 
 type EditResolution = "1k" | "2k";
-type EditModel = "grok" | "lumiveil_v1.0" | "qwen" | "seedream" | "flux";
+type EditModel = "grok" | "lumiveil_v1.0" | "qwen" | "seedream55" | "seedream" | "flux";
 type RegisteredAvatar = {
   id: string;
   name: string;
@@ -257,7 +257,7 @@ export default function Home() {
   const [editSrc, setEditSrc] = useState<string | null>(null);
   const [editPrompt, setEditPrompt] = useState("");
   const [editResolution, setEditResolution] = useState<EditResolution>("1k");
-  const [editModel, setEditModel] = useState<EditModel>("grok");
+  const [editModel, setEditModel] = useState<EditModel>("seedream55");
   const [editLoading, setEditLoading] = useState(false);
   const [editResult, setEditResult] = useState<string | null>(null);
   const [editStatus, setEditStatus] = useState("");
@@ -1056,13 +1056,14 @@ export default function Home() {
 
       setEditStatus(
         editModel === "qwen" ? "Qwen Image Edit 2.0 で編集中..." :
+        editModel === "seedream55" ? "Seedream 5.5 で編集中..." :
         editModel === "seedream" ? "Seedream v5 Pro で編集中..." :
         editModel === "flux" ? "FLUX.1 Kontext で編集中..." :
         "Grok Imagine で編集中..."
       );
       formData.append("model", editModel);
       formData.append("resolution", editResolution);
-      if (editModel === "qwen" || editModel === "seedream" || editModel === "flux") formData.append("provider", editModel);
+      if (editModel === "qwen" || editModel === "seedream55" || editModel === "seedream" || editModel === "flux") formData.append("provider", editModel);
       const res = await fetch("/api/edit", { method: "POST", body: formData });
       const data = await parseJsonResponse(res);
       if (!res.ok || data.error) throw new Error(data.error ?? "編集に失敗しました");
@@ -3306,6 +3307,7 @@ export default function Home() {
                   <div style={sectionLabelStyle}>モデル</div>
                   <div style={buttonRowStyle}>
                     {([
+                      { id: "seedream55", label: "Seedream 5.5", desc: "おすすめ・顔維持が得意" },
                       { id: "grok", label: "Grok Imagine 2.0", desc: "高品質・高速" },
                       { id: "qwen", label: "Qwen Image Edit 2.0", desc: "顔保持が得意" },
                       { id: "seedream", label: "Seedream v5 Pro", desc: "顔維持・高精度編集" },
@@ -3322,14 +3324,16 @@ export default function Home() {
                     ))}
                   </div>
                   <div style={{ marginTop: 8, fontSize: 11, color: "#6a6258" }}>
-                    {editModel === "qwen"
+                    {editModel === "seedream55"
+                        ? "接続先: fal.ai / bytedance/seedream/v5.5/edit"
+                        : editModel === "qwen"
                         ? "接続先: fal.ai / fal-ai/qwen-image-2/edit"
                         : editModel === "seedream"
                           ? "接続先: fal.ai / bytedance/seedream/v5/pro/edit"
                           : editModel === "flux"
                             ? "接続先: fal.ai / fal-ai/flux-pro/kontext/multi"
                             : "接続先: fal.ai / xai/grok-imagine-image/v2.0/edit"}
-                    ・料金目安: {editTabCredits(editModel, editModel === "grok" ? editResolution : "2k")}クレジット
+                    ・料金目安: {editTabCredits(editModel, editModel === "grok" || editModel === "seedream55" ? editResolution : "2k")}クレジット
                   </div>
                 </div>
 
@@ -3378,7 +3382,9 @@ export default function Home() {
                     ))}
                   </div>
                   <div style={{ marginTop: 8, fontSize: 11, color: "#6a6258" }}>
-                    料金目安: {editTabCredits("grok", editResolution)}クレジット。顔保持指定は入れていますが、顔固定専用モデルではありません。
+                    料金目安: {editTabCredits(editModel, editModel === "grok" || editModel === "seedream55" ? editResolution : "2k")}クレジット。{editModel === "seedream55" || editModel === "seedream" || editModel === "qwen"
+                      ? "顔を保ったまま編集するのが得意です（まれに顔が変わることがあります）。"
+                      : "顔をできるだけ保つ指定を入れています（まれに顔が変わることがあります）。"}
                   </div>
                 </div>
                 <div style={panelStyle}>

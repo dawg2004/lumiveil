@@ -37,6 +37,8 @@ export const MODEL_IDS = {
   grokImagineEditV20: "xai/grok-imagine-image/v2.0/edit",
   qwenImage2Edit: "fal-ai/qwen-image-2/edit",
   seedreamV5ProEdit: "bytedance/seedream/v5/pro/edit",
+  /** fal 経由の Seedream 5.5 Edit（2026-12-13〜画像編集タブの標準） */
+  seedreamV55Edit: "bytedance/seedream/v5.5/edit",
   fluxKontextMulti: "fal-ai/flux-pro/kontext/multi",
   flux2Edit: "fal-ai/flux-2/edit",
   flux2TurboEdit: "fal-ai/flux-2/turbo/edit",
@@ -68,6 +70,7 @@ const LABELS: Record<string, string> = {
   [MODEL_IDS.grokImagineEditV20]: "Grok Imagine 2.0 (fal)",
   [MODEL_IDS.qwenImage2Edit]: "Qwen Image Edit 2.0 (fal)",
   [MODEL_IDS.seedreamV5ProEdit]: "Seedream 5.0 Pro (fal)",
+  [MODEL_IDS.seedreamV55Edit]: "Seedream 5.5 (fal)",
   [MODEL_IDS.fluxKontextMulti]: "FLUX.1 Kontext multi (fal)",
   [MODEL_IDS.flux2Edit]: "FLUX.2 dev (fal)",
   [MODEL_IDS.flux2TurboEdit]: "FLUX.2 turbo (fal)",
@@ -140,6 +143,11 @@ export function computeGenerationCost(info: GenerationCostInfo): CostResult {
         estimated: Boolean(info.estimated),
         label,
       };
+    }
+    // fal Seedream 5.5 Edit: 1k / 1.5k $0.03、2k $0.0525、4k $0.1185 per 出力。入力画像は 1 枚ごとに $0.012（1 枚目も含む）。
+    case MODEL_IDS.seedreamV55Edit: {
+      const base = resolution === "2k" ? 0.0525 : 0.03;
+      return { usd: round6(base + 0.012 * inputs), estimated: false, label };
     }
     // Siray Seedream 5.0 Pro i2i Spicy: 1k 階層 $0.045 / 2k 階層 $0.09 per 枚、2 枚目以降の入力画像は 1 枚 $0.003
     case MODEL_IDS.sirayWanSeedream5I2I: {
