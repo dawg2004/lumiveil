@@ -8,7 +8,7 @@ import { uploadBufferToStorage, uploadToStorage } from "@/lib/upload-to-storage"
 import { evaluateTabAccess, getRequestIp } from "@/lib/access-control";
 import { MODEL_IDS, buildCostSettings, type GenerationCostInfo } from "@/lib/generation-cost";
 import { creditsForGeneration, insufficientCreditsMessage } from "@/lib/pricing";
-import { createSirayTask, fetchSirayOutput, waitForSirayTask } from "@/lib/siray";
+import { fetchSirayOutput, submitSirayTask, waitForSirayTask } from "@/lib/siray";
 import { costColumnsFromSettings, insertGenerationHistory } from "@/lib/generation-history-insert";
 
 export const runtime = "nodejs";
@@ -284,14 +284,17 @@ async function callSiraySeedreamEdit(
   const imageUrls = await uploadFilesForSiray(files);
   const size = await pickSirayImageSize(files[0], tier);
 
-  const taskId = await createSirayTask(apiKey, "image", {
+  const submitted = await submitSirayTask(apiKey, "image", {
     model,
     prompt,
     images: imageUrls,
     size,
     output_format: "jpg",
   });
-  const resultUrl = await waitForSirayTask(apiKey, "image", taskId, { timeoutMs: SIRAY_POLL_TIMEOUT_MS });
+  // 通常は task_id をポーリングする。投入時点で結果 URL が返った場合はそれを使う。
+  const resultUrl = submitted.taskId
+    ? await waitForSirayTask(apiKey, "image", submitted.taskId, { timeoutMs: SIRAY_POLL_TIMEOUT_MS })
+    : (submitted.outputUrl as string);
 
   const resultResponse = await fetchSirayOutput(resultUrl, apiKey);
   if (!resultResponse.ok) {
