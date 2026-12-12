@@ -169,6 +169,42 @@ export function computeGenerationCost(info: GenerationCostInfo): CostResult {
     // サーバー内の sharp 処理なので外部 API 料金なし
     case MODEL_IDS.mosaicLocal:
       return { usd: 0, estimated: false, label };
+    // fal flux/dev: $0.025 / メガピクセル（切り上げ）。text-to-image は portrait_4_3（約 0.8MP）→ 1MP 扱い
+    case MODEL_IDS.falFluxDev:
+      return { usd: 0.025, estimated: false, label };
+    // Atlas Cloud Wan 2.2 Turbo（Spicy）: $0.02 × 秒数（最低 5 秒）× 解像度係数（480p=1 / 720p=2 / 1080p=3）
+    // 出典: https://www.atlascloud.ai/models/atlascloud/wan-2.2-turbo/image-to-video （Turbo 本体の料金表）
+    //       https://static.atlascloud.ai/model/readme/atlascloud-wan-2.2-turbo-spicy-infinite-image-to-video.md （Spicy Infinite 版・同式）
+    // Spicy（非 Infinite）版そのものの料金ページは確認できなかったため、同じ式で推定扱い。
+    case MODEL_IDS.atlasWan22TurboSpicyI2V: {
+      const d = Number(info.duration_sec ?? 0);
+      if (!d) return { usd: null, estimated: false, label, note: "秒数不明" };
+      const factor = resolution === "1080p" ? 3 : resolution === "720p" ? 2 : 1;
+      return { usd: round6(0.02 * Math.max(5, d) * factor), estimated: true, label, note: "Turbo / Spicy Infinite の料金式から推定" };
+    }
+    // Atlas Cloud Wan 2.6 Spicy: $0.10/秒（720p）× 秒数（最低 5 秒）× 解像度係数
+    //   1080p=1.5 / 1080p-sr=1.2 / 1440p-sr=2.1333（480p は提供なし）。アカウント割引前の定価。
+    // 出典: https://static.atlascloud.ai/model/readme/atlascloud-wan-2.6-spicy-image-to-video.md
+    case MODEL_IDS.atlasWan26SpicyI2V: {
+      const d = Number(info.duration_sec ?? 0);
+      if (!d) return { usd: null, estimated: false, label, note: "秒数不明" };
+      const factor =
+        resolution === "1440p-sr" ? 2.1333 :
+        resolution === "1080p-sr" ? 1.2 :
+        resolution === "1080p" ? 1.5 : 1;
+      return { usd: round6(0.1 * Math.max(5, d) * factor), estimated: false, label };
+    }
+    // Atlas Cloud Wan 2.6 I2V Flash: 公式ページ内で価格が食い違っている。
+    //   モデルページの表: 720p $0.25/5s（= $0.05/秒）、1080p $0.375/5s（= $0.075/秒）、最低 2 秒
+    //   Wan 2.6 一覧ページ: Image-to-video $0.07/秒（定価 $0.10/秒）
+    // 保守的に高い方の $0.07/秒（720p）、1080p はその 1.5 倍で見積もり、推定扱いにする。
+    // 出典: https://www.atlascloud.ai/models/alibaba/wan-2.6/image-to-video-flash , https://www.atlascloud.ai/models/wan2.6
+    case MODEL_IDS.atlasWan26FlashI2V: {
+      const d = Number(info.duration_sec ?? 0);
+      if (!d) return { usd: null, estimated: false, label, note: "秒数不明" };
+      const rate = resolution === "1080p" ? 0.105 : 0.07;
+      return { usd: round6(rate * Math.max(2, d)), estimated: true, label, note: "公式ページ内の価格差のうち高い方で推定" };
+    }
     // fal Grok 動画: 480p $0.05/秒、720p $0.07/秒、+ 入力画像 $0.002
     case MODEL_IDS.grokImagineVideo: {
       const d = Number(info.duration_sec ?? 0);

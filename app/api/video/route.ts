@@ -4,7 +4,7 @@ import { createClient, type SupabaseClient, type User } from "@supabase/supabase
 import { createServerSupabaseClient } from "@/lib/supabase-server";
 import { uploadToStorage } from "@/lib/upload-to-storage";
 import { evaluateTabAccess, getRequestIp } from "@/lib/access-control";
-import { falVideoCredits } from "@/lib/pricing";
+import { falVideoCredits, insufficientCreditsMessage } from "@/lib/pricing";
 import { MODEL_IDS as COST_MODEL_IDS, buildCostSettings } from "@/lib/generation-cost";
 import { costColumnsFromSettings, insertGenerationHistory } from "@/lib/generation-history-insert";
 
@@ -199,7 +199,7 @@ export async function POST(req: NextRequest) {
 
     const creditsNeeded = falVideoCredits(model, duration, resolution);
     if (Number(shop.credits ?? 0) < creditsNeeded) {
-      return NextResponse.json({ error: "クレジット不足です。チャージ後に再度お試しください。" }, { status: 402 });
+      return NextResponse.json({ error: insufficientCreditsMessage(creditsNeeded, Number(shop.credits ?? 0)) }, { status: 402 });
     }
 
     const imageUrl = await uploadToFal(file);

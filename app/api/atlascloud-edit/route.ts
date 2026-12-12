@@ -5,6 +5,7 @@ import { createServerSupabaseClient } from "@/lib/supabase-server";
 import { uploadToStorage } from "@/lib/upload-to-storage";
 import { evaluateTabAccess, getRequestIp } from "@/lib/access-control";
 import { MODEL_IDS, buildCostSettings } from "@/lib/generation-cost";
+import { creditsForGeneration, insufficientCreditsMessage } from "@/lib/pricing";
 import { costColumnsFromSettings, insertGenerationHistory } from "@/lib/generation-history-insert";
 
 export const runtime = "nodejs";
@@ -62,14 +63,14 @@ async function getShopRecord(client: SupabaseClient, userId: string) {
   return data;
 }
 
-async function decrementCredits(adminClient: SupabaseClient, shopId: string, currentCredits: number) {
-  const nextCredits = Math.max(0, currentCredits - 1);
+async function decrementCredits(adminClient: SupabaseClient, shopId: string, currentCredits: number, amount: number) {
+  const nextCredits = Math.max(0, currentCredits - amount);
   const { error } = await adminClient.from("shops").update({ credits: nextCredits }).eq("id", shopId);
   if (error) throw new Error(error.message);
   return nextCredits;
 }
 
-async function saveHistory(adminClient: SupabaseClient, userId: string, prompt: string, url: string) {
+async function saveHistory(adminClient: SupabaseClient, userId: string, prompt: string, url: string, creditsUsed: number) {
   const { data: shop } = await adminClient.from("shops").select("id").eq("user_id", userId).maybeSingle();
   const shopId = shop?.id ?? userId;
 
@@ -87,7 +88,7 @@ async function saveHistory(adminClient: SupabaseClient, userId: string, prompt: 
     prompt: `${HISTORY_PREFIX}${JSON.stringify({ kind: "image", prompt: `Wan-2.6編集: ${prompt}`, url })}`,
     image_urls: [url],
     settings,
-    credits_used: 1,
+    credits_used: creditsUsed,
   }, costColumnsFromSettings(settings));
 }
 
@@ -132,7 +133,11 @@ export async function POST(req: NextRequest) {
     const access = evaluateTabAccess(shop, "edit", getRequestIp(req));
     if (!access.ok) return NextResponse.json({ error: access.error }, { status: access.status });
 
-    if (currentCredits <= 0) return NextResponse.json({ error: "クレジット不足です。チャージ後に再度お試しください。" }, { status: 402 });
+    // 実費に連動したクレジット（Wan 2.6 編集 $0.021/枚 → 1 クレジット）。生成の前に残高を確認する。
+    const creditsNeeded = creditsForGeneration({ model_id: MODEL_IDS.atlasWan26ImageEdit });
+    if (currentCredits < creditsNeeded) {
+      return NextResponse.json({ error: insufficientCreditsMessage(creditsNeeded, currentCredits) }, { status: 402 });
+    }
 
     const formData = await req.formData();
     const file = formData.get("file");
@@ -184,8 +189,8 @@ export async function POST(req: NextRequest) {
     }
 
     const adminClient = createAdminSupabaseClient();
-    await saveHistory(adminClient, user.id, prompt, url);
-    const credits = await decrementCredits(adminClient, shop.id, currentCredits);
+    await saveHistory(adminClient, user.id, prompt, url, creditsNeeded);
+    const credits = await decrementCredits(adminClient, shop.id, currentCredits, creditsNeeded);
 
     return NextResponse.json({ url, credits });
   } catch (error) {

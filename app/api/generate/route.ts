@@ -5,6 +5,7 @@ import { uploadToStorage } from "@/lib/upload-to-storage";
 import { evaluateTabAccess, getRequestIp } from "@/lib/access-control";
 import { MODEL_IDS, buildCostSettings } from "@/lib/generation-cost";
 import { costColumnsFromSettings, insertGenerationHistory } from "@/lib/generation-history-insert";
+import { creditsForGeneration, insufficientCreditsMessage } from "@/lib/pricing";
 
 function getAdminClient() {
   return createClient(
@@ -27,13 +28,20 @@ export async function POST(req: NextRequest) {
 
     const { data: shop } = await getAdminClient()
       .from("shops")
-      .select("id, allowed_tabs, last_login_ip")
+      .select("id, credits, allowed_tabs, last_login_ip")
       .eq("user_id", user.id)
       .maybeSingle();
 
     const access = evaluateTabAccess(shop, "generate", getRequestIp(req));
     if (!access.ok) {
       return NextResponse.json({ error: access.error }, { status: access.status });
+    }
+
+    // 実費に連動したクレジット。instant-id の公式料金は未確認のため、料金表にない場合は保守的な代替値（$0.05 = 1 クレジット）。
+    const creditsNeeded = creditsForGeneration({ model_id: MODEL_IDS.falInstantId });
+    const currentCredits = Number(shop?.credits ?? 0);
+    if (shop && currentCredits < creditsNeeded) {
+      return NextResponse.json({ error: insufficientCreditsMessage(creditsNeeded, currentCredits) }, { status: 402 });
     }
 
     const falUrl = await generateImage(imageUrl, prompt, background);
@@ -52,8 +60,13 @@ export async function POST(req: NextRequest) {
       prompt: `${HISTORY_PREFIX}${JSON.stringify({ kind: "image", prompt, url: storedUrl })}`,
       image_urls: [storedUrl],
       settings,
-      credits_used: 1,
+      credits_used: creditsNeeded,
     }, costColumnsFromSettings(settings));
+
+    // 履歴に記録した分だけ残高から引く（従来は履歴に 1 と書くだけで残高は減っていなかった）
+    if (shop?.id) {
+      await getAdminClient().from("shops").update({ credits: Math.max(0, currentCredits - creditsNeeded) }).eq("id", shop.id);
+    }
 
     return NextResponse.json({ url: storedUrl });
   } catch (error) {
