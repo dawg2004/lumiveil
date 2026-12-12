@@ -114,7 +114,7 @@ export function buildResponse(session: EditSession): ChatResponse {
     case "spicy_menu":
       return {
         state: session.step,
-        message: "Spicy（Seedream 5.0 Pro）で編集したい内容を入力してください。",
+        message: "Spicy（Seedream）で編集したい内容を入力してください。",
         session,
       };
 
