@@ -77,12 +77,9 @@ export function falVideoCredits(model: string, duration: number, resolution: str
 
 // ---- 画面（動画タブ）のモデルキー → 料金表のモデル ID ----
 
-/** 動画タブのモデルキー（VideoModel）。fal / Atlas Cloud / Siray すべてを同じ関数で見積もる。 */
+/** 動画タブのモデルキー（VideoModel）。fal / Siray を同じ関数で見積もる。 */
 const VIDEO_TAB_COST_MODEL: Record<string, string> = {
   ...FAL_VIDEO_COST_MODEL,
-  atlas_turbo: MODEL_IDS.atlasWan22TurboSpicyI2V,
-  atlas_wan26: MODEL_IDS.atlasWan26SpicyI2V,
-  atlas_wan26_flash: MODEL_IDS.atlasWan26FlashI2V,
   siray_wan30: MODEL_IDS.sirayWan30Ref2V,
 };
 
@@ -103,7 +100,6 @@ const EDIT_TAB_COST_MODEL: Record<string, string> = {
   qwen: MODEL_IDS.qwenImage2Edit,
   seedream: MODEL_IDS.seedreamV5ProEdit,
   flux: MODEL_IDS.fluxKontextMulti,
-  atlas: MODEL_IDS.atlasWan26ImageEdit,
 };
 
 /** 画像編集タブ・背景タブでモデルを選んだときの必要クレジット数 */

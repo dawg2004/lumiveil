@@ -21,13 +21,10 @@ type ImageSize = { width: number; height: number };
 type MosaicMode = "blur" | "gaussian" | "simple";
 type MosaicPrecision = "standard" | "precise";
 type MosaicTargetId = "genitals" | "nipples" | "buttocks" | "face";
-type VideoModel = "grok" | "grok_v15" | "seedance" | "atlas_turbo" | "atlas_wan26" | "atlas_wan26_flash" | "siray_wan30";
+type VideoModel = "grok" | "grok_v15" | "seedance" | "siray_wan30";
 
-// 非同期 API 経由の動画モデル（Atlas Cloud / Siray）。endpoint はそれぞれの API ルート。
-const ATLAS_VIDEO_VARIANTS: Partial<Record<VideoModel, { variant: string; label: string; endpoint: string }>> = {
-  atlas_turbo: { variant: "turbo", label: "Wan-2.2 Turbo", endpoint: "/api/atlascloud-video" },
-  atlas_wan26: { variant: "wan26", label: "Wan-2.6", endpoint: "/api/atlascloud-video" },
-  atlas_wan26_flash: { variant: "wan26_flash", label: "Wan-2.6 Flash", endpoint: "/api/atlascloud-video" },
+// 非同期 API 経由の動画モデル（Siray）。endpoint は API ルート。
+const ASYNC_VIDEO_VARIANTS: Partial<Record<VideoModel, { variant: string; label: string; endpoint: string }>> = {
   siray_wan30: { variant: "wan30_ref2v", label: "Wan-3.0", endpoint: "/api/siray-video" },
 };
 
@@ -35,7 +32,7 @@ const HEAD_SWAP_PROMPT =
   "Composite these two photos into a single photorealistic image. Keep the body, pose, clothing, and background from the FIRST image exactly as they are. Replace everything from the neck up — head, hairstyle, hair color, and facial features — with the head from the SECOND image. Match the skin tone, lighting direction, color grading, and camera angle so the new head attaches naturally and seamlessly to the first image's neck and body. Do not change the body, clothing, pose, or background from the first image, and do not include anything from the second image other than the head and hairstyle.";
 
 type EditResolution = "1k" | "2k";
-type EditModel = "grok" | "lumiveil_v1.0" | "atlas" | "qwen" | "seedream" | "flux";
+type EditModel = "grok" | "lumiveil_v1.0" | "qwen" | "seedream" | "flux";
 type RegisteredAvatar = {
   id: string;
   name: string;
@@ -261,7 +258,6 @@ export default function Home() {
   const [editPrompt, setEditPrompt] = useState("");
   const [editResolution, setEditResolution] = useState<EditResolution>("1k");
   const [editModel, setEditModel] = useState<EditModel>("grok");
-  const [atlasSize, setAtlasSize] = useState("1280*1280");
   const [editLoading, setEditLoading] = useState(false);
   const [editResult, setEditResult] = useState<string | null>(null);
   const [editStatus, setEditStatus] = useState("");
@@ -1058,43 +1054,28 @@ export default function Home() {
       formData.append("file", editFile);
       formData.append("prompt", editPrompt);
 
-      if (editModel === "atlas") {
-        setEditStatus("Wan-2.6 で編集中... (最大5分かかる場合があります)");
-        formData.append("size", atlasSize);
-        const token = await getAuthToken();
-        const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
-        const res = await fetch("/api/atlascloud-edit", { method: "POST", headers, body: formData });
-        const data = await parseJsonResponse(res);
-        if (!res.ok || data.error) throw new Error(data.error ?? "Wan-2.6編集に失敗しました");
-        setEditResult(data.url);
-        lastSavedEditResultRef.current = data.url;
-        if (data.credits != null) setCredits(data.credits);
-        void loadHistory();
-        setEditStatus("Wan-2.6編集が完了しました。");
-      } else {
-        setEditStatus(
-          editModel === "qwen" ? "Qwen Image Edit 2.0 で編集中..." :
-          editModel === "seedream" ? "Seedream v5 Pro で編集中..." :
-          editModel === "flux" ? "FLUX.1 Kontext で編集中..." :
-          "Grok Imagine で編集中..."
-        );
-        formData.append("model", editModel);
-        formData.append("resolution", editResolution);
-        if (editModel === "qwen" || editModel === "seedream" || editModel === "flux") formData.append("provider", editModel);
-        const res = await fetch("/api/edit", { method: "POST", body: formData });
-        const data = await parseJsonResponse(res);
-        if (!res.ok || data.error) throw new Error(data.error ?? "編集に失敗しました");
-        setEditResult(data.url);
-        lastSavedEditResultRef.current = data.url;
-        void loadHistory();
-        setEditStatus("編集が完了しました。");
-      }
+      setEditStatus(
+        editModel === "qwen" ? "Qwen Image Edit 2.0 で編集中..." :
+        editModel === "seedream" ? "Seedream v5 Pro で編集中..." :
+        editModel === "flux" ? "FLUX.1 Kontext で編集中..." :
+        "Grok Imagine で編集中..."
+      );
+      formData.append("model", editModel);
+      formData.append("resolution", editResolution);
+      if (editModel === "qwen" || editModel === "seedream" || editModel === "flux") formData.append("provider", editModel);
+      const res = await fetch("/api/edit", { method: "POST", body: formData });
+      const data = await parseJsonResponse(res);
+      if (!res.ok || data.error) throw new Error(data.error ?? "編集に失敗しました");
+      setEditResult(data.url);
+      lastSavedEditResultRef.current = data.url;
+      void loadHistory();
+      setEditStatus("編集が完了しました。");
     } catch (error) {
       setEditStatus(error instanceof Error ? error.message : "編集に失敗しました");
     } finally {
       setEditLoading(false);
     }
-  }, [atlasSize, editFile, editModel, editPrompt, editResolution, getAuthToken, loadHistory]);
+  }, [editFile, editModel, editPrompt, editResolution, getAuthToken, loadHistory]);
 
   const resetEdit = useCallback(() => {
     setEditFile(null);
@@ -1272,9 +1253,9 @@ export default function Home() {
     videoPollErrorCountRef.current = 0;
     videoPollErrorCountRef2.current = 0;
 
-    const atlasVariant = ATLAS_VIDEO_VARIANTS[videoModel];
-    if (atlasVariant) {
-      const { variant, label, endpoint } = atlasVariant;
+    const asyncVariant = ASYNC_VIDEO_VARIANTS[videoModel];
+    if (asyncVariant) {
+      const { variant, label, endpoint } = asyncVariant;
       setVideoStatus(`${label} で生成中... (最大5分かかる場合があります)`);
       try {
         const formData = new FormData();
@@ -3329,7 +3310,6 @@ export default function Home() {
                       { id: "qwen", label: "Qwen Image Edit 2.0", desc: "顔保持が得意" },
                       { id: "seedream", label: "Seedream v5 Pro", desc: "顔維持・高精度編集" },
                       { id: "flux", label: "FLUX.1 Kontext", desc: "顔・体型維持に強い" },
-                      { id: "atlas", label: "Wan-2.6", desc: "画像編集特化" },
                     ] as { id: EditModel; label: string; desc: string }[]).map(m => (
                       <button
                         key={m.id}
@@ -3342,9 +3322,7 @@ export default function Home() {
                     ))}
                   </div>
                   <div style={{ marginTop: 8, fontSize: 11, color: "#6a6258" }}>
-                    {editModel === "atlas"
-                      ? "接続先: atlascloud.ai / alibaba/wan-2.6/image-edit"
-                      : editModel === "qwen"
+                    {editModel === "qwen"
                         ? "接続先: fal.ai / fal-ai/qwen-image-2/edit"
                         : editModel === "seedream"
                           ? "接続先: fal.ai / bytedance/seedream/v5/pro/edit"
@@ -3386,45 +3364,23 @@ export default function Home() {
                   <BlockedKeywordWarning prompt={editPrompt} keywords={blockedKeywords} />
                 </div>
 
-                {editModel !== "atlas" && (
-                  <div style={panelStyle}>
-                    <div style={sectionLabelStyle}>解像度</div>
-                    <div style={buttonRowStyle}>
-                      {(["1k", "2k"] as EditResolution[]).map(resolution => (
-                        <button
-                          key={resolution}
-                          onClick={() => setEditResolution(resolution)}
-                          style={choiceButtonStyle(editResolution === resolution)}
-                        >
-                          {resolution}
-                        </button>
-                      ))}
-                    </div>
-                    <div style={{ marginTop: 8, fontSize: 11, color: "#6a6258" }}>
-                      料金目安: {editTabCredits("grok", editResolution)}クレジット。顔保持指定は入れていますが、顔固定専用モデルではありません。
-                    </div>
+                <div style={panelStyle}>
+                  <div style={sectionLabelStyle}>解像度</div>
+                  <div style={buttonRowStyle}>
+                    {(["1k", "2k"] as EditResolution[]).map(resolution => (
+                      <button
+                        key={resolution}
+                        onClick={() => setEditResolution(resolution)}
+                        style={choiceButtonStyle(editResolution === resolution)}
+                      >
+                        {resolution}
+                      </button>
+                    ))}
                   </div>
-                )}
-                {editModel === "atlas" && (
-                  <div style={panelStyle}>
-                    <div style={sectionLabelStyle}>出力サイズ</div>
-                    <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-                      {["1280*1280", "1280*720", "720*1280", "1024*1024", "960*1280", "1280*960"].map(s => (
-                        <button
-                          key={s}
-                          onClick={() => setAtlasSize(s)}
-                          style={choiceButtonStyle(atlasSize === s)}
-                        >
-                          {s}
-                        </button>
-                      ))}
-                    </div>
-                    <div style={{ marginTop: 8, fontSize: 11, color: "#6a6258", lineHeight: 1.5 }}>
-                      生成に最大5分かかる場合があります。
-                    </div>
+                  <div style={{ marginTop: 8, fontSize: 11, color: "#6a6258" }}>
+                    料金目安: {editTabCredits("grok", editResolution)}クレジット。顔保持指定は入れていますが、顔固定専用モデルではありません。
                   </div>
-                )}
-
+                </div>
                 <div style={panelStyle}>
                   {editStatus ? (
                     <div
@@ -3832,28 +3788,21 @@ export default function Home() {
                 <div style={panelStyle}>
                   <div style={sectionLabelStyle}>モデル</div>
                   <div style={buttonRowStyle}>
-                    {(["grok", "grok_v15", "seedance", "atlas_turbo", "atlas_wan26", "atlas_wan26_flash", "siray_wan30"] as VideoModel[]).map(id => (
+                    {(["grok", "grok_v15", "seedance", "siray_wan30"] as VideoModel[]).map(id => (
                       <button
                         key={id}
                         onClick={() => {
                           setVideoModel(id);
                           // Grokは最大10秒なので15秒選択中なら10秒に戻す
                           if (id === "grok" && videoDuration === 15) setVideoDuration(10);
-                          // atlas_turboは5秒/8秒のみなので15秒/10秒選択中なら5秒に戻す
-                          if (id === "atlas_turbo" && videoDuration !== 5 && videoDuration !== 8) setVideoDuration(5);
-                          if (id !== "atlas_turbo" && videoDuration === 8) setVideoDuration(5);
-                          // atlas_turbo以外は1080p非対応なので選択中なら720pに戻す
-                          if (id !== "atlas_turbo" && id !== "siray_wan30" && videoResolution === "1080p") setVideoResolution("720p");
-                          // atlas_wan26系は480p非対応なので選択中なら720pに戻す
-                          if ((id === "atlas_wan26" || id === "atlas_wan26_flash") && videoResolution === "480p") setVideoResolution("720p");
-                          // atlas_wan26以外は1080p-sr/1440p-sr非対応なので選択中なら720pに戻す
-                          if (id !== "atlas_wan26" && (videoResolution === "1080p-sr" || videoResolution === "1440p-sr")) setVideoResolution("720p");
+                          // Wan-3.0 以外は 1080p 非対応なので選択中なら 720p に戻す
+                          if (id !== "siray_wan30" && videoResolution === "1080p") setVideoResolution("720p");
                           // Grok以外に切り替えたらstitchモードをリセット
                           if (id !== "grok_v15") setVideoStitchMode(false);
                         }}
                         style={choiceButtonStyle(videoModel === id)}
                       >
-                        {id === "grok" ? "Grok" : id === "grok_v15" ? "Grok v1.5" : id === "seedance" ? "Seedance 2" : id === "atlas_turbo" ? "Wan-2.2 Turbo" : id === "atlas_wan26" ? "Wan-2.6" : id === "siray_wan30" ? "Wan-3.0" : "Wan-2.6 Flash"}
+                        {id === "grok" ? "Grok" : id === "grok_v15" ? "Grok v1.5" : id === "seedance" ? "Seedance 2" : "Wan-3.0"}
                       </button>
                     ))}
                   </div>
@@ -3864,13 +3813,7 @@ export default function Home() {
                         ? "xAI Grok Imagine v1.5 — 高品質・30秒ステッチ対応"
                         : videoModel === "seedance"
                           ? "ByteDance Seedance 2.0 Fast — 音声付き生成"
-                          : videoModel === "atlas_turbo"
-                            ? "AtlasCloud Wan-2.2 Turbo — rCM高速化 · 480p/720p/1080p対応"
-                            : videoModel === "siray_wan30"
-                              ? "Siray Wan-3.0 ref2v — 参照画像から動画生成 · 480p/720p/1080p対応"
-                            : videoModel === "atlas_wan26_flash"
-                              ? "AtlasCloud Wan-2.6 Flash — 高速・低コスト · マルチカメラ演出対応 · 720p/1080p対応"
-                              : "AtlasCloud Wan-2.6 — 表現力の高いモーション · 720p/1080p/1080p-sr/1440p-sr対応"}
+                          : "Siray Wan-3.0 ref2v — 参照画像から動画生成 · 480p/720p/1080p対応"}
                   </div>
                 </div>
 
@@ -3908,7 +3851,7 @@ export default function Home() {
                 <div style={panelStyle}>
                   <div style={sectionLabelStyle}>尺</div>
                   <div style={buttonRowStyle}>
-                    {(videoModel === "atlas_turbo" ? [5, 8] : [5, 10, 15]).map(d => {
+                    {[5, 10, 15].map(d => {
                       const disabled = videoModel === "grok" && d === 15;
                       return (
                         <button
@@ -3928,9 +3871,6 @@ export default function Home() {
                   </div>
                   {videoModel === "grok" && (
                     <div style={{ marginTop: 6, fontSize: 11, color: "#9b8060" }}>Grokは最大10秒まで</div>
-                  )}
-                  {videoModel === "atlas_turbo" && (
-                    <div style={{ marginTop: 6, fontSize: 11, color: "#9b8060" }}>Wan-2.2 Turboは5秒/8秒のみ</div>
                   )}
                   {videoModel === "grok_v15" && videoDuration === 15 && (
                     <div style={{ marginTop: 10 }}>
@@ -3955,15 +3895,9 @@ export default function Home() {
                 <div style={panelStyle}>
                   <div style={sectionLabelStyle}>解像度</div>
                   <div style={buttonRowStyle}>
-                    {(videoModel === "atlas_turbo"
+                    {(videoModel === "siray_wan30"
                       ? ["480p", "720p", "1080p"]
-                      : videoModel === "atlas_wan26"
-                        ? ["720p", "1080p", "1080p-sr", "1440p-sr"]
-                        : videoModel === "atlas_wan26_flash"
-                          ? ["720p", "1080p"]
-                          : videoModel === "siray_wan30"
-                            ? ["480p", "720p", "1080p"]
-                          : ["480p", "720p"]
+                      : ["480p", "720p"]
                     ).map(r => (
                       <button key={r} onClick={() => setVideoResolution(r)} style={choiceButtonStyle(videoResolution === r)}>
                         {r}
