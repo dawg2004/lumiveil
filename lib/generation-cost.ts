@@ -52,6 +52,8 @@ export const MODEL_IDS = {
   falInstantId: "fal-ai/instant-id",
   falFluxDev: "fal-ai/flux/dev",
   mosaicLocal: "local/sharp-mosaic",
+  /** 高精度モザイク: Siray の画像対応 LLM（Grok 4.1 fast）で部位を検出し、モザイクは sharp で合成 */
+  mosaicAiDetect: "x-ai/grok-4.1-fast-non-reasoning",
   grokImagineVideo: "xai/grok-imagine-video/image-to-video",
   grokImagineVideoV15: "xai/grok-imagine-video/v1.5/image-to-video",
   seedance20FastI2V: "bytedance/seedance-2.0/fast/image-to-video",
@@ -78,6 +80,7 @@ const LABELS: Record<string, string> = {
   [MODEL_IDS.falInstantId]: "instant-id (fal)",
   [MODEL_IDS.falFluxDev]: "FLUX dev (fal)",
   [MODEL_IDS.mosaicLocal]: "モザイク（サーバー内処理）",
+  [MODEL_IDS.mosaicAiDetect]: "高精度モザイク AI 検出 (Siray Grok 4.1 fast)",
   [MODEL_IDS.grokImagineVideo]: "Grok 動画 (fal)",
   [MODEL_IDS.grokImagineVideoV15]: "Grok v1.5 動画 (fal)",
   [MODEL_IDS.seedance20FastI2V]: "Seedance 2.0 fast 動画 (fal)",
@@ -169,6 +172,10 @@ export function computeGenerationCost(info: GenerationCostInfo): CostResult {
     // サーバー内の sharp 処理なので外部 API 料金なし
     case MODEL_IDS.mosaicLocal:
       return { usd: 0, estimated: false, label };
+    // 高精度モザイクの AI 検出: 画像入力 約 900 トークン + 出力 約 100〜600 トークン
+    // （Siray の Grok 4.1 fast: 入力 $0.20 / 出力 $0.50 per 1M トークン想定）で 1 回 約 $0.001。余裕を見て $0.002 の推定値。
+    case MODEL_IDS.mosaicAiDetect:
+      return { usd: 0.002, estimated: true, label, note: "トークン課金のため 1 回あたりの推定値" };
     // fal flux/dev: $0.025 / メガピクセル（切り上げ）。text-to-image は portrait_4_3（約 0.8MP）→ 1MP 扱い
     case MODEL_IDS.falFluxDev:
       return { usd: 0.025, estimated: false, label };

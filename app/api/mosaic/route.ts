@@ -5,9 +5,13 @@ import { createServerSupabaseClient } from "@/lib/supabase-server";
 import { evaluateTabAccess, getRequestIp } from "@/lib/access-control";
 import { uploadBufferToStorage } from "@/lib/upload-to-storage";
 import { MODEL_IDS, buildCostSettings } from "@/lib/generation-cost";
+import { creditsForGeneration } from "@/lib/pricing";
+import { detectMosaicRegions, parseMosaicTargets, type DetectedBox } from "@/lib/mosaic-detect";
 import { costColumnsFromSettings, insertGenerationHistory } from "@/lib/generation-history-insert";
 
 export const runtime = "nodejs";
+// 高精度モード: AI 検出（最大 50 秒）+ 合成 + アップロード
+export const maxDuration = 60;
 
 const HISTORY_PREFIX = "LUMIVEIL_HISTORY::";
 
@@ -48,22 +52,41 @@ async function getShopRecord(client: SupabaseClient, userId: string) {
   return data;
 }
 
-async function decrementCredits(client: SupabaseClient, shopId: string, currentCredits: number) {
-  const nextCredits = Math.max(0, currentCredits - 1);
+async function decrementCredits(client: SupabaseClient, shopId: string, currentCredits: number, amount = 1) {
+  if (amount <= 0) return currentCredits;
+  const nextCredits = Math.max(0, currentCredits - amount);
   const { error } = await client.from("shops").update({ credits: nextCredits }).eq("id", shopId);
   if (error) throw new Error(error.message);
   return nextCredits;
 }
 
-async function saveMosaicHistory(adminClient: SupabaseClient, shopId: string, url: string) {
-  const settings = buildCostSettings("image", { model_id: MODEL_IDS.mosaicLocal });
+type MosaicPrecision = "standard" | "precise";
+
+function parsePrecision(raw: FormDataEntryValue | null): MosaicPrecision | null {
+  const value = String(raw ?? "").trim();
+  if (!value || value === "standard") return "standard";
+  if (value === "precise") return "precise";
+  return null;
+}
+
+async function saveMosaicHistory(
+  adminClient: SupabaseClient,
+  shopId: string,
+  url: string,
+  options: { precision: MosaicPrecision; creditsUsed: number; detected?: DetectedBox[] }
+) {
+  const modelId = options.precision === "precise" ? MODEL_IDS.mosaicAiDetect : MODEL_IDS.mosaicLocal;
+  const settings = buildCostSettings("image", { model_id: modelId }, {
+    mosaic_precision: options.precision,
+    ...(options.detected ? { mosaic_detected: options.detected.map(box => box.target) } : {}),
+  });
   const { error } = await insertGenerationHistory(adminClient, {
     shop_id: shopId,
     avatar_id: null,
-    prompt: `${HISTORY_PREFIX}${JSON.stringify({ kind: "image", prompt: "モザイク加工", url })}`,
+    prompt: `${HISTORY_PREFIX}${JSON.stringify({ kind: "image", prompt: options.precision === "precise" ? "モザイク加工（AI高精度）" : "モザイク加工", url })}`,
     image_urls: [url],
     settings,
-    credits_used: 1,
+    credits_used: options.creditsUsed,
   }, costColumnsFromSettings(settings));
   if (error) {
     console.error("mosaic history insert failed", error.message);
@@ -706,6 +729,46 @@ async function applyAlphaMask(
     .toBuffer();
 }
 
+// AI が検出したボックスごとに、検出の誤差を見込んで広げた範囲をピクセルモザイクにして元画像へ合成する。
+const DETECT_EXPAND: Record<DetectedBox["target"], number> = {
+  genitals: 0.3,
+  nipples: 0.5,
+  buttocks: 0.1,
+  face: 0.12,
+};
+
+async function applyDetectedMosaic(
+  source: Buffer,
+  boxes: DetectedBox[],
+  imageWidth: number,
+  imageHeight: number,
+  strength: number
+) {
+  // 強度 1〜5: ボックスの短辺を何分割するか（小さいほどブロックが大きい）
+  const divisor = [12, 9, 7, 5, 4][Math.max(0, Math.min(4, strength - 1))];
+  const overlays: sharp.OverlayOptions[] = [];
+
+  for (const box of boxes) {
+    const expanded = expandRegion({ left: box.x, top: box.y, width: box.width, height: box.height }, imageWidth, imageHeight, DETECT_EXPAND[box.target], DETECT_EXPAND[box.target]);
+    const block = Math.max(6, Math.round(Math.min(expanded.width, expanded.height) / divisor));
+    const downW = Math.max(1, Math.round(expanded.width / block));
+    const downH = Math.max(1, Math.round(expanded.height / block));
+    // sharp は 1 つのパイプラインで resize を 1 回しか実行しないため、縮小と拡大は別々に行う。
+    const shrunk = await sharp(source)
+      .extract(expanded)
+      .resize(downW, downH, { kernel: "cubic" })
+      .png()
+      .toBuffer();
+    const tile = await sharp(shrunk)
+      .resize(expanded.width, expanded.height, { kernel: "nearest" })
+      .png()
+      .toBuffer();
+    overlays.push({ input: tile, left: expanded.left, top: expanded.top });
+  }
+
+  return sharp(source).composite(overlays).png().toBuffer();
+}
+
 export async function POST(req: NextRequest) {
   try {
     const { user, client } = await getAuthenticatedContext(req);
@@ -726,12 +789,22 @@ export async function POST(req: NextRequest) {
       }
     }
 
+    const formData = await req.formData();
+    const precision = parsePrecision(formData.get("precision"));
+    if (!precision) {
+      return NextResponse.json({ error: "precision が不正です。" }, { status: 400 });
+    }
+
+    // 標準モード（サーバー内 sharp 処理）は 0 クレジット。高精度（AI 検出）は実費 $0.05 ごとに 1 クレジット（最低 1）。
+    const requiredCredits =
+      precision === "precise"
+        ? creditsForGeneration({ model_id: MODEL_IDS.mosaicAiDetect })
+        : 0;
     const currentCredits = Number(shop.credits ?? 0);
-    if (currentCredits <= 0) {
+    if (requiredCredits > 0 && currentCredits < requiredCredits) {
       return NextResponse.json({ error: "クレジット不足です。チャージ後に再度お試しください。" }, { status: 402 });
     }
 
-    const formData = await req.formData();
     const file = formData.get("file");
     const scope = String(formData.get("scope") ?? "face") as Scope;
     const style = parseStyle(formData);
@@ -756,72 +829,111 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "invalid image" }, { status: 400 });
     }
 
-    const regionPolygon = parseFacePolygon(
-      formData.get("regionPolygon") ?? formData.get("facePolygon"),
-      imageWidth,
-      imageHeight
-    );
-    let region: Region;
+    let output: Buffer;
+    let detectedBoxes: DetectedBox[] | undefined;
 
-    if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(width) && Number.isFinite(height)) {
-      if (boxMode === "region") {
-        region = {
-          ...clampRegion(x, y, width, height, imageWidth, imageHeight),
-          ellipseRx: scope === "face" ? 0.38 : 0.3,
-          ellipseRy: scope === "face" ? 0.48 : 0.3,
-          blurMask: scope === "face" ? 3 : 10,
-          maskShape: scope === "face" ? "oval" : "capsule",
-        };
-      } else {
-        region = regionForFaceBox(scope, imageWidth, imageHeight, x, y, width, height);
+    if (precision === "precise") {
+      const targets = parseMosaicTargets(String(formData.get("targets") ?? ""));
+      if (!targets) {
+        return NextResponse.json({ error: "targets が不正です。" }, { status: 400 });
       }
+
+      // 検出は長辺 1280px 以内に縮小した JPEG で行い、得た座標を元画像のピクセルに戻して合成する。
+      const detectionJpeg = await sharp(normalizedBytes)
+        .resize({ width: 1280, height: 1280, fit: "inside", withoutEnlargement: true })
+        .jpeg({ quality: 85 })
+        .toBuffer();
+
+      try {
+        detectedBoxes = await detectMosaicRegions(detectionJpeg, imageWidth, imageHeight, targets);
+      } catch (error) {
+        console.error("mosaic detect failed", error);
+        const message = error instanceof Error && error.message.startsWith("AI が")
+          ? error.message
+          : "AI 検出に失敗しました。時間をおいて再度お試しください（クレジットは消費していません）。";
+        return NextResponse.json({ error: message }, { status: 502 });
+      }
+
+      if (!detectedBoxes.length) {
+        return NextResponse.json(
+          { error: "隠す対象を検出できませんでした。クレジットは消費していません。無料（標準）モードで枠を指定するか、別の画像でお試しください。" },
+          { status: 422 }
+        );
+      }
+
+      output = await applyDetectedMosaic(normalizedBytes, detectedBoxes, imageWidth, imageHeight, strength);
     } else {
-      region = regionForScope(scope, imageWidth, imageHeight);
-    }
-
-    if (style === "simple_mosaic") {
-      const expanded = expandRegion(
-        region,
+      const regionPolygon = parseFacePolygon(
+        formData.get("regionPolygon") ?? formData.get("facePolygon"),
         imageWidth,
-        imageHeight,
-        scope === "face" ? 0.02 : 0.12,
-        scope === "face" ? 0.02 : 0.14
+        imageHeight
       );
+      let region: Region;
 
-      region = {
-        ...region,
-        ...expanded,
-      };
+      if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(width) && Number.isFinite(height)) {
+        if (boxMode === "region") {
+          region = {
+            ...clampRegion(x, y, width, height, imageWidth, imageHeight),
+            ellipseRx: scope === "face" ? 0.38 : 0.3,
+            ellipseRy: scope === "face" ? 0.48 : 0.3,
+            blurMask: scope === "face" ? 3 : 10,
+            maskShape: scope === "face" ? "oval" : "capsule",
+          };
+        } else {
+          region = regionForFaceBox(scope, imageWidth, imageHeight, x, y, width, height);
+        }
+      } else {
+        region = regionForScope(scope, imageWidth, imageHeight);
+      }
+
+      if (style === "simple_mosaic") {
+        const expanded = expandRegion(
+          region,
+          imageWidth,
+          imageHeight,
+          scope === "face" ? 0.02 : 0.12,
+          scope === "face" ? 0.02 : 0.14
+        );
+
+        region = {
+          ...region,
+          ...expanded,
+        };
+      }
+
+      region = tunePartialRegion(region, scope, imageWidth, imageHeight);
+
+      const fullEffect = await applyFullImageEffect(normalizedBytes, style, strength, imageWidth, imageHeight, region, scope);
+      const maskPolygon = scope === "face" ? regionPolygon : null;
+      let alphaMask = await buildFullImageMask(imageWidth, imageHeight, region, maskPolygon);
+      if (maskPolygon && !hasUsableMask(alphaMask, region)) {
+        alphaMask = await buildFullImageMask(imageWidth, imageHeight, region);
+      }
+      const maskedEffect = await applyFullImageMask(fullEffect, alphaMask, imageWidth, imageHeight);
+
+      output = await sharp(normalizedBytes)
+        .composite([
+          {
+            input: maskedEffect,
+            left: 0,
+            top: 0,
+          },
+        ])
+        .png()
+        .toBuffer();
     }
-
-    region = tunePartialRegion(region, scope, imageWidth, imageHeight);
-
-    const fullEffect = await applyFullImageEffect(normalizedBytes, style, strength, imageWidth, imageHeight, region, scope);
-    const maskPolygon = scope === "face" ? regionPolygon : null;
-    let alphaMask = await buildFullImageMask(imageWidth, imageHeight, region, maskPolygon);
-    if (maskPolygon && !hasUsableMask(alphaMask, region)) {
-      alphaMask = await buildFullImageMask(imageWidth, imageHeight, region);
-    }
-    const maskedEffect = await applyFullImageMask(fullEffect, alphaMask, imageWidth, imageHeight);
-
-    const output = await sharp(normalizedBytes)
-      .composite([
-        {
-          input: maskedEffect,
-          left: 0,
-          top: 0,
-        },
-      ])
-      .png()
-      .toBuffer();
 
     const adminClient = createAdminSupabaseClient();
-    const nextCredits = await decrementCredits(adminClient, shop.id, currentCredits);
+    const nextCredits = await decrementCredits(adminClient, shop.id, currentCredits, requiredCredits);
 
     let resultUrl: string | undefined;
     try {
       resultUrl = await uploadBufferToStorage(output, "image/png", "image");
-      await saveMosaicHistory(adminClient, shop.id, resultUrl);
+      await saveMosaicHistory(adminClient, shop.id, resultUrl, {
+        precision,
+        creditsUsed: requiredCredits,
+        detected: detectedBoxes,
+      });
     } catch (err) {
       console.error("mosaic history save failed, continuing:", err);
     }
