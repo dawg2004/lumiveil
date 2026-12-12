@@ -4,6 +4,7 @@ import { createClient, type SupabaseClient, type User } from "@supabase/supabase
 import { createServerSupabaseClient } from "@/lib/supabase-server";
 import { uploadToStorage } from "@/lib/upload-to-storage";
 import { MODEL_IDS, buildCostSettings } from "@/lib/generation-cost";
+import { creditsForGeneration, insufficientCreditsMessage } from "@/lib/pricing";
 import { costColumnsFromSettings, insertGenerationHistory } from "@/lib/generation-history-insert";
 
 export const runtime = "nodejs";
@@ -62,8 +63,10 @@ export async function POST(req: NextRequest) {
       .maybeSingle();
     if (shopError) throw new Error(shopError.message);
     if (!shop?.id) return NextResponse.json({ error: "ショップ情報が見つかりません" }, { status: 400 });
-    if (Number(shop.credits) <= 0) {
-      return NextResponse.json({ error: "クレジット不足です。チャージ後に再度お試しください。" }, { status: 402 });
+    // 実費に連動したクレジット（FLUX dev $0.025/枚 → 1 クレジット）。生成の前に残高を確認する。
+    const creditsNeeded = creditsForGeneration({ model_id: MODEL_IDS.falFluxDev });
+    if (Number(shop.credits) < creditsNeeded) {
+      return NextResponse.json({ error: insufficientCreditsMessage(creditsNeeded, Number(shop.credits)) }, { status: 402 });
     }
 
     fal.config({ credentials: FAL_KEY });
@@ -98,10 +101,10 @@ export async function POST(req: NextRequest) {
       prompt: `${HISTORY_PREFIX}${JSON.stringify({ kind: "image", prompt, url: finalUrl })}`,
       image_urls: [finalUrl],
       settings,
-      credits_used: 1,
+      credits_used: creditsNeeded,
     }, costColumnsFromSettings(settings));
 
-    const nextCredits = Math.max(0, Number(shop.credits) - 1);
+    const nextCredits = Math.max(0, Number(shop.credits) - creditsNeeded);
     await adminClient.from("shops").update({ credits: nextCredits }).eq("id", shop.id);
 
     return NextResponse.json({ url: finalUrl, credits: nextCredits });

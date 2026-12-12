@@ -7,6 +7,7 @@ import { computeFlux2ImageSize, type Flux2ImageSize } from "@/lib/flux2-image-si
 import { uploadBufferToStorage, uploadToStorage } from "@/lib/upload-to-storage";
 import { evaluateTabAccess, getRequestIp } from "@/lib/access-control";
 import { MODEL_IDS, buildCostSettings, type GenerationCostInfo } from "@/lib/generation-cost";
+import { creditsForGeneration, insufficientCreditsMessage } from "@/lib/pricing";
 import { createSirayTask, fetchSirayOutput, waitForSirayTask } from "@/lib/siray";
 import { costColumnsFromSettings, insertGenerationHistory } from "@/lib/generation-history-insert";
 
@@ -337,7 +338,8 @@ async function saveGenerationHistory(
   userId: string,
   prompt: string,
   generatedUrl: string,
-  costInfo?: GenerationCostInfo
+  costInfo?: GenerationCostInfo,
+  creditsUsed = 1
 ) {
   const { data: shop, error: shopError } = await adminClient
     .from("shops")
@@ -374,7 +376,7 @@ async function saveGenerationHistory(
     }),
     image_urls: [generatedUrl],
     settings,
-    credits_used: 1,
+    credits_used: creditsUsed,
   }, costColumnsFromSettings(settings));
 
   if (error) {
@@ -382,8 +384,8 @@ async function saveGenerationHistory(
   }
 }
 
-async function decrementCredits(adminClient: SupabaseClient, shopId: string, currentCredits: number) {
-  const nextCredits = Math.max(0, currentCredits - 1);
+async function decrementCredits(adminClient: SupabaseClient, shopId: string, currentCredits: number, amount: number) {
+  const nextCredits = Math.max(0, currentCredits - amount);
 
   const { error } = await adminClient
     .from("shops")
@@ -456,6 +458,8 @@ export async function POST(req: NextRequest) {
     let url: string;
     let revisedPrompt = "";
     let costInfo: GenerationCostInfo;
+    // 実費に連動したクレジット数（= max(1, ceil(実費USD / 0.05))）。生成の前に決めて残高を確認する。
+    let creditsNeeded = 1;
 
     const fullPrompt = `${FACE_PRESERVATION_PROMPT}\n${WATERMARK_REMOVAL_PROMPT}\n\n${prompt}`;
 
@@ -477,17 +481,56 @@ export async function POST(req: NextRequest) {
       const seedreamModel = SIRAY_SEEDREAM_MODELS[seedreamChoice];
 
       const files = [file, ...(file2 instanceof File ? [file2] : [])];
-      const result = await callSiraySeedreamEdit(SIRAY_KEY, files, fullPrompt, resolution, seedreamModel);
-      url = result.url;
-      revisedPrompt = result.revisedPrompt;
       costInfo = {
         model_id: seedreamModel,
         resolution: resolution === "2k" ? "2k" : "1k",
         input_images: files.length,
       };
+      creditsNeeded = creditsForGeneration(costInfo);
+      if (currentCredits < creditsNeeded) {
+        return NextResponse.json({ error: insufficientCreditsMessage(creditsNeeded, currentCredits) }, { status: 402 });
+      }
+
+      const result = await callSiraySeedreamEdit(SIRAY_KEY, files, fullPrompt, resolution, seedreamModel);
+      url = result.url;
+      revisedPrompt = result.revisedPrompt;
     } else {
       if (!FAL_KEY) {
         return NextResponse.json({ error: "FAL_API_KEY is not configured" }, { status: 500 });
+      }
+
+      const inputCount = file2 instanceof File ? 2 : 1;
+      const flux2ImageSize = isFlux2Provider(provider) ? await getPersonImageSize(file) : null;
+
+      // 実費を先に見積もって残高を確認する（アップロード・生成の前）
+      if (provider === "qwen") {
+        costInfo = { model_id: MODEL_IDS.qwenImage2Edit, input_images: inputCount };
+      } else if (provider === "seedream") {
+        costInfo = { model_id: MODEL_IDS.seedreamV5ProEdit, input_images: inputCount };
+      } else if (isFlux2Provider(provider)) {
+        // 出力サイズ未指定のときは fal の既定（turbo は square_hd = 1024x1024）= 1MP とみなす
+        const outputMegapixels = flux2ImageSize
+          ? (flux2ImageSize.width * flux2ImageSize.height) / 1_000_000
+          : 1;
+        costInfo = {
+          model_id: provider === "flux2" ? MODEL_IDS.flux2Edit : MODEL_IDS.flux2TurboEdit,
+          input_images: inputCount,
+          output_megapixels: outputMegapixels,
+          // 出力サイズを指定できなかった場合は既定サイズ不明のため推定扱い
+          estimated: !flux2ImageSize,
+        };
+      } else if (provider === "flux") {
+        costInfo = { model_id: MODEL_IDS.fluxKontextMulti, input_images: inputCount };
+      } else {
+        costInfo = {
+          model_id: MODEL_IDS.grokImagineEditV20,
+          resolution: toGrokImagineV20Resolution(resolution),
+          input_images: inputCount,
+        };
+      }
+      creditsNeeded = creditsForGeneration(costInfo);
+      if (currentCredits < creditsNeeded) {
+        return NextResponse.json({ error: insufficientCreditsMessage(creditsNeeded, currentCredits) }, { status: 402 });
       }
 
       const imageUrl = await uploadToFal(file);
@@ -497,7 +540,6 @@ export async function POST(req: NextRequest) {
       }
 
       const fluxPrompt = `Change the clothing according to this instruction: ${prompt}. Keep the person's face, identity, pose, and background as close as possible. Remove any watermarks.`;
-      const flux2ImageSize = isFlux2Provider(provider) ? await getPersonImageSize(file) : null;
 
       const result = provider === "qwen"
         ? await callFalEditModel(QWEN_EDIT_MODEL, "Qwen Image", imageUrls, fullPrompt, {
@@ -544,37 +586,11 @@ export async function POST(req: NextRequest) {
 
       url = result.url;
       revisedPrompt = result.revisedPrompt;
-
-      if (provider === "qwen") {
-        costInfo = { model_id: MODEL_IDS.qwenImage2Edit, input_images: imageUrls.length };
-      } else if (provider === "seedream") {
-        costInfo = { model_id: MODEL_IDS.seedreamV5ProEdit, input_images: imageUrls.length };
-      } else if (isFlux2Provider(provider)) {
-        // 出力サイズ未指定のときは fal の既定（turbo は square_hd = 1024x1024）= 1MP とみなす
-        const outputMegapixels = flux2ImageSize
-          ? (flux2ImageSize.width * flux2ImageSize.height) / 1_000_000
-          : 1;
-        costInfo = {
-          model_id: provider === "flux2" ? MODEL_IDS.flux2Edit : MODEL_IDS.flux2TurboEdit,
-          input_images: imageUrls.length,
-          output_megapixels: outputMegapixels,
-          // 出力サイズを指定できなかった場合は既定サイズ不明のため推定扱い
-          estimated: !flux2ImageSize,
-        };
-      } else if (provider === "flux") {
-        costInfo = { model_id: MODEL_IDS.fluxKontextMulti, input_images: imageUrls.length };
-      } else {
-        costInfo = {
-          model_id: MODEL_IDS.grokImagineEditV20,
-          resolution: toGrokImagineV20Resolution(resolution),
-          input_images: imageUrls.length,
-        };
-      }
     }
 
     const adminClient = createAdminSupabaseClient();
-    await saveGenerationHistory(adminClient, user.id, prompt, url, costInfo);
-    const credits = await decrementCredits(adminClient, shop.id, currentCredits);
+    await saveGenerationHistory(adminClient, user.id, prompt, url, costInfo, creditsNeeded);
+    const credits = await decrementCredits(adminClient, shop.id, currentCredits, creditsNeeded);
 
     return NextResponse.json({
       url,

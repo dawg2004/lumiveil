@@ -5,6 +5,7 @@ import { createServerSupabaseClient } from "@/lib/supabase-server";
 import { uploadToStorage } from "@/lib/upload-to-storage";
 import { evaluateTabAccess, getRequestIp } from "@/lib/access-control";
 import { MODEL_IDS, buildCostSettings } from "@/lib/generation-cost";
+import { creditsForGeneration, insufficientCreditsMessage } from "@/lib/pricing";
 import { costColumnsFromSettings, insertGenerationHistory } from "@/lib/generation-history-insert";
 
 export const runtime = "nodejs";
@@ -67,7 +68,7 @@ async function getShopRecord(client: SupabaseClient, userId: string) {
   return data;
 }
 
-async function saveGenerationHistory(adminClient: SupabaseClient, userId: string, generatedUrl: string) {
+async function saveGenerationHistory(adminClient: SupabaseClient, userId: string, generatedUrl: string, creditsUsed: number) {
   const { data: shop } = await adminClient
     .from("shops")
     .select("id")
@@ -90,12 +91,12 @@ async function saveGenerationHistory(adminClient: SupabaseClient, userId: string
     prompt: `${HISTORY_PREFIX}${JSON.stringify({ kind: "image", prompt: "顔ハメ編集", url: generatedUrl })}`,
     image_urls: [generatedUrl],
     settings,
-    credits_used: 1,
+    credits_used: creditsUsed,
   }, costColumnsFromSettings(settings));
 }
 
-async function decrementCredits(adminClient: SupabaseClient, shopId: string, currentCredits: number) {
-  const nextCredits = Math.max(0, currentCredits - 1);
+async function decrementCredits(adminClient: SupabaseClient, shopId: string, currentCredits: number, amount: number) {
+  const nextCredits = Math.max(0, currentCredits - amount);
   await adminClient.from("shops").update({ credits: nextCredits }).eq("id", shopId);
   return nextCredits;
 }
@@ -122,8 +123,10 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: access.error }, { status: access.status });
     }
 
-    if (currentCredits <= 0) {
-      return NextResponse.json({ error: "クレジット不足です。チャージ後に再度お試しください。" }, { status: 402 });
+    // fal face-swap の公式料金は未確認のため、料金表にない場合は保守的な代替値（$0.05 = 1 クレジット）で計算される。
+    const creditsNeeded = creditsForGeneration({ model_id: MODEL_IDS.falFaceSwap, input_images: 2 });
+    if (currentCredits < creditsNeeded) {
+      return NextResponse.json({ error: insufficientCreditsMessage(creditsNeeded, currentCredits) }, { status: 402 });
     }
 
     const formData = await req.formData();
@@ -160,8 +163,8 @@ export async function POST(req: NextRequest) {
     }
 
     const adminClient = createAdminSupabaseClient();
-    await saveGenerationHistory(adminClient, user.id, finalUrl);
-    const credits = await decrementCredits(adminClient, shop.id, currentCredits);
+    await saveGenerationHistory(adminClient, user.id, finalUrl, creditsNeeded);
+    const credits = await decrementCredits(adminClient, shop.id, currentCredits, creditsNeeded);
 
     return NextResponse.json({ url: finalUrl, credits });
   } catch (error) {

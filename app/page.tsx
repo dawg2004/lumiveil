@@ -5,7 +5,7 @@ import { TOPUP_PACKS, type TopupPackId } from "@/lib/credit-packs";
 import { createClient } from "@/lib/supabase";
 import { type CSSProperties, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { GATED_TABS } from "@/lib/access-control";
-import { priceToCredits, falVideoCredits } from "@/lib/pricing";
+import { editTabCredits, faceswapCredits, textToImageCredits, videoTabCredits } from "@/lib/pricing";
 import {
   BACKGROUND_COMPOSITE_PROMPT,
   BACKGROUND_PRESET_LABELS,
@@ -1910,7 +1910,7 @@ export default function Home() {
                     ))}
                   </div>
                   <div style={{ marginTop: 8, fontSize: 11, color: "#6a6258" }}>
-                    接続先: {bgModel === "qwen" ? "fal.ai / fal-ai/qwen-image-2/edit" : "fal.ai / xai/grok-imagine-image/v2.0/edit"}・料金目安: 1クレジット
+                    接続先: {bgModel === "qwen" ? "fal.ai / fal-ai/qwen-image-2/edit" : "fal.ai / xai/grok-imagine-image/v2.0/edit"}・料金目安: {editTabCredits(bgModel, "1k")}クレジット
                   </div>
                 </div>
 
@@ -2119,7 +2119,7 @@ export default function Home() {
                   disabled={!(analyzePromptJa.trim() || analyzePrompt.trim()) || !analyzeFile || analyzeGenLoading}
                   style={{ ...actionButtonStyle, width: "100%", marginTop: 12, opacity: !(analyzePromptJa.trim() || analyzePrompt.trim()) || !analyzeFile || analyzeGenLoading ? 0.5 : 1, cursor: !(analyzePromptJa.trim() || analyzePrompt.trim()) || !analyzeFile || analyzeGenLoading ? "not-allowed" : "pointer" }}
                 >
-                  {analyzeGenLoading ? "編集中..." : "② 画像を編集（1クレジット）"}
+                  {analyzeGenLoading ? "編集中..." : `② 画像を編集（${textToImageCredits()}クレジット）`}
                 </button>
               </div>
 
@@ -3249,6 +3249,7 @@ export default function Home() {
                           : editModel === "flux"
                             ? "接続先: fal.ai / fal-ai/flux-pro/kontext/multi"
                             : "接続先: fal.ai / xai/grok-imagine-image/v2.0/edit"}
+                    ・料金目安: {editTabCredits(editModel, editModel === "grok" ? editResolution : "2k")}クレジット
                   </div>
                 </div>
 
@@ -3298,7 +3299,7 @@ export default function Home() {
                       ))}
                     </div>
                     <div style={{ marginTop: 8, fontSize: 11, color: "#6a6258" }}>
-                      料金目安: {priceToCredits(editResolution === "1k" ? 0.07 : 0.09)}クレジット。顔保持指定は入れていますが、顔固定専用モデルではありません。
+                      料金目安: {editTabCredits("grok", editResolution)}クレジット。顔保持指定は入れていますが、顔固定専用モデルではありません。
                     </div>
                   </div>
                 )}
@@ -3513,7 +3514,7 @@ export default function Home() {
               <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
                 <div style={panelStyle}>
                   <div style={{ fontSize: 11, color: "#6a6258", lineHeight: 1.7 }}>
-                    {priceToCredits(0.05)}クレジット
+                    {faceswapCredits()}クレジット
                   </div>
                 </div>
 
@@ -3897,9 +3898,7 @@ export default function Home() {
                     {videoLoading ? "生成中..." : "動画を生成する"}
                   </button>
                   <div style={{ marginTop: 8, fontSize: 11, color: "#6a6258", textAlign: "center" }}>
-                    {ATLAS_VIDEO_VARIANTS[videoModel]
-                      ? "推定コスト: 1クレジット"
-                      : `推定コスト: ${falVideoCredits(videoModel, videoDuration, videoResolution)}クレジット`}
+                    推定コスト: {videoTabCredits(videoModel, videoDuration, videoResolution)}クレジット
                   </div>
                 </div>
               </div>

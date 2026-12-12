@@ -5,6 +5,7 @@ import { createServerSupabaseClient } from "@/lib/supabase-server";
 import { uploadToStorage } from "@/lib/upload-to-storage";
 import { evaluateTabAccess, getRequestIp } from "@/lib/access-control";
 import { buildCostSettings, type GenerationCostInfo } from "@/lib/generation-cost";
+import { creditsForGeneration, insufficientCreditsMessage } from "@/lib/pricing";
 import { costColumnsFromSettings, insertGenerationHistory } from "@/lib/generation-history-insert";
 
 export const runtime = "nodejs";
@@ -97,8 +98,8 @@ async function getShopRecord(client: SupabaseClient, userId: string) {
   return data;
 }
 
-async function decrementCredits(adminClient: SupabaseClient, shopId: string, currentCredits: number) {
-  const nextCredits = Math.max(0, currentCredits - 1);
+async function decrementCredits(adminClient: SupabaseClient, shopId: string, currentCredits: number, amount: number) {
+  const nextCredits = Math.max(0, currentCredits - amount);
   const { error } = await adminClient.from("shops").update({ credits: nextCredits }).eq("id", shopId);
   if (error) throw new Error(error.message);
   return nextCredits;
@@ -110,7 +111,8 @@ async function saveHistory(
   label: string,
   prompt: string,
   url: string,
-  costInfo?: GenerationCostInfo
+  costInfo: GenerationCostInfo | undefined,
+  creditsUsed: number
 ) {
   const { data: shop } = await adminClient.from("shops").select("id").eq("user_id", userId).maybeSingle();
   const shopId = shop?.id ?? userId;
@@ -131,7 +133,7 @@ async function saveHistory(
     prompt: `${HISTORY_PREFIX}${JSON.stringify({ kind: "video", prompt: `${label}動画: ${prompt}`, url })}`,
     image_urls: [url],
     settings,
-    credits_used: 1,
+    credits_used: creditsUsed,
   }, costColumnsFromSettings(settings));
 }
 
@@ -176,8 +178,6 @@ export async function POST(req: NextRequest) {
     const access = evaluateTabAccess(shop, "video", getRequestIp(req));
     if (!access.ok) return NextResponse.json({ error: access.error }, { status: access.status });
 
-    if (currentCredits <= 0) return NextResponse.json({ error: "クレジット不足です。チャージ後に再度お試しください。" }, { status: 402 });
-
     const formData = await req.formData();
     const file = formData.get("file");
     const prompt = String(formData.get("prompt") ?? "").trim();
@@ -193,6 +193,18 @@ export async function POST(req: NextRequest) {
     if (!prompt) return NextResponse.json({ error: "prompt が必要です" }, { status: 400 });
     if (!variant.resolutions.includes(resolution)) {
       return NextResponse.json({ error: "resolution が不正です" }, { status: 400 });
+    }
+
+    // 実費に連動したクレジット（モデル・解像度・秒数で変わる）。アップロード・生成の前に残高を確認する。
+    const costInfo: GenerationCostInfo = {
+      model_id: variant.model,
+      duration_sec: duration,
+      resolution,
+      input_images: 1,
+    };
+    const creditsNeeded = creditsForGeneration(costInfo);
+    if (currentCredits < creditsNeeded) {
+      return NextResponse.json({ error: insufficientCreditsMessage(creditsNeeded, currentCredits) }, { status: 402 });
     }
 
     const imageUrl = await uploadToFal(file);
@@ -232,12 +244,8 @@ export async function POST(req: NextRequest) {
     }
 
     const adminClient = createAdminSupabaseClient();
-    await saveHistory(adminClient, user.id, variant.label, prompt, url, {
-      model_id: variant.model,
-      duration_sec: duration,
-      resolution,
-    });
-    const credits = await decrementCredits(adminClient, shop.id, currentCredits);
+    await saveHistory(adminClient, user.id, variant.label, prompt, url, costInfo, creditsNeeded);
+    const credits = await decrementCredits(adminClient, shop.id, currentCredits, creditsNeeded);
 
     return NextResponse.json({ url, credits });
   } catch (error) {

@@ -12,6 +12,7 @@ import {
 } from "react";
 
 import { detectFirstFace, type FaceBox } from "@/lib/faceDetector";
+import { flux2Credits, siraySeedreamCredits } from "@/lib/pricing";
 import {
   BACKGROUND_COMPOSITE_PROMPT,
   BACKGROUND_PRESET_LABELS,
@@ -1452,8 +1453,8 @@ function Flux2QualityToggle({
   onSelect: (value: Flux2Quality) => void;
 }) {
   const items: Array<{ label: string; value: Flux2Quality }> = [
-    { label: TEXT.flux2QualityDev, value: "dev" },
-    { label: TEXT.flux2QualityTurbo, value: "turbo" },
+    { label: `${TEXT.flux2QualityDev}・${flux2Credits("dev")}クレジット`, value: "dev" },
+    { label: `${TEXT.flux2QualityTurbo}・${flux2Credits("turbo")}クレジット`, value: "turbo" },
   ];
 
   return (
@@ -1491,8 +1492,8 @@ function SeedreamModelToggle({
   onSelect: (value: SeedreamModel) => void;
 }) {
   const items: Array<{ label: string; note: string; value: SeedreamModel }> = [
-    { label: "Seedream 5.5", note: "標準・高速・安い", value: "5.5" },
-    { label: "Seedream 5.0 Pro", note: "従来モデル", value: "5.0-pro" },
+    { label: "Seedream 5.5", note: `標準・高速・安い・${siraySeedreamCredits("5.5")}クレジット`, value: "5.5" },
+    { label: "Seedream 5.0 Pro", note: `従来モデル・${siraySeedreamCredits("5.0-pro")}クレジット`, value: "5.0-pro" },
   ];
 
   return (
