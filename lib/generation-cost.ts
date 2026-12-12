@@ -37,7 +37,7 @@ export const MODEL_IDS = {
   grokImagineEditV20: "xai/grok-imagine-image/v2.0/edit",
   qwenImage2Edit: "fal-ai/qwen-image-2/edit",
   seedreamV5ProEdit: "bytedance/seedream/v5/pro/edit",
-  /** fal 経由の Seedream 5.5 Edit（2026-12-13〜画像編集タブの標準） */
+  /** fal 経由の Seedream 5.5 Edit（2026-12-13 に画像編集タブで一時使用。履歴の表示・料金計算のために残す） */
   seedreamV55Edit: "bytedance/seedream/v5.5/edit",
   fluxKontextMulti: "fal-ai/flux-pro/kontext/multi",
   flux2Edit: "fal-ai/flux-2/edit",

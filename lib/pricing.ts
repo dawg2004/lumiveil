@@ -99,7 +99,8 @@ const EDIT_TAB_COST_MODEL: Record<string, string> = {
   grok: MODEL_IDS.grokImagineEditV20,
   qwen: MODEL_IDS.qwenImage2Edit,
   seedream: MODEL_IDS.seedreamV5ProEdit,
-  seedream55: MODEL_IDS.seedreamV55Edit,
+  // 画像編集タブの Seedream 5.5 は Siray の Spicy 版（ステップ生成と同じ）
+  seedream55: MODEL_IDS.siraySeedream55I2I,
   flux: MODEL_IDS.fluxKontextMulti,
 };
 
