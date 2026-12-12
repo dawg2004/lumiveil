@@ -33,8 +33,19 @@ type Flux2Provider = keyof typeof FLUX2_EDIT_MODELS;
 function isFlux2Provider(value: string): value is Flux2Provider {
   return value === "flux2" || value === "flux2-turbo";
 }
-// Siray（siray.ai）の Seedream 5.0 Pro i2i Spicy。API の詳細は lib/siray.ts を参照。
-const SIRAY_SEEDREAM_MODEL = "bytedance/seedream-5.0-pro-i2i-spicy";
+// Siray（siray.ai）の Seedream i2i Spicy。API の詳細は lib/siray.ts を参照。
+// クライアントは seedream_model（"5.5" / "5.0-pro"）で選べる。未指定・旧クライアントは標準の 5.5。
+// モデル ID はこの許可リストからのみ決める（クライアントから任意のモデル ID は受け取らない）。
+const SIRAY_SEEDREAM_MODELS = {
+  "5.5": MODEL_IDS.siraySeedream55I2I,
+  "5.0-pro": MODEL_IDS.sirayWanSeedream5I2I,
+} as const;
+type SiraySeedreamChoice = keyof typeof SIRAY_SEEDREAM_MODELS;
+const SIRAY_SEEDREAM_DEFAULT: SiraySeedreamChoice = "5.5";
+
+function isSiraySeedreamChoice(value: string): value is SiraySeedreamChoice {
+  return Object.prototype.hasOwnProperty.call(SIRAY_SEEDREAM_MODELS, value);
+}
 const SIRAY_POLL_TIMEOUT_MS = 180_000;
 // Siray の Seedream は size が固定リスト（aspect_ratio: auto が無い）なので、入力画像の縦横比に一番近いサイズを選ぶ。
 // 1k 階層は $0.045、2k 階層は $0.09（公式料金表より）。
@@ -265,14 +276,15 @@ async function callSiraySeedreamEdit(
   apiKey: string,
   files: File[],
   prompt: string,
-  resolution: string
+  resolution: string,
+  model: string
 ): Promise<{ url: string; revisedPrompt: string }> {
   const tier: "1k" | "2k" = resolution === "2k" ? "2k" : "1k";
   const imageUrls = await uploadFilesForSiray(files);
   const size = await pickSirayImageSize(files[0], tier);
 
   const taskId = await createSirayTask(apiKey, "image", {
-    model: SIRAY_SEEDREAM_MODEL,
+    model,
     prompt,
     images: imageUrls,
     size,
@@ -454,12 +466,22 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: "SIRAY_API_KEY is not configured" }, { status: 500 });
       }
 
+      const seedreamModelRaw = String(formData.get("seedream_model") ?? "").trim();
+      let seedreamChoice: SiraySeedreamChoice = SIRAY_SEEDREAM_DEFAULT;
+      if (seedreamModelRaw) {
+        if (!isSiraySeedreamChoice(seedreamModelRaw)) {
+          return NextResponse.json({ error: "invalid seedream_model" }, { status: 400 });
+        }
+        seedreamChoice = seedreamModelRaw;
+      }
+      const seedreamModel = SIRAY_SEEDREAM_MODELS[seedreamChoice];
+
       const files = [file, ...(file2 instanceof File ? [file2] : [])];
-      const result = await callSiraySeedreamEdit(SIRAY_KEY, files, fullPrompt, resolution);
+      const result = await callSiraySeedreamEdit(SIRAY_KEY, files, fullPrompt, resolution, seedreamModel);
       url = result.url;
       revisedPrompt = result.revisedPrompt;
       costInfo = {
-        model_id: MODEL_IDS.sirayWanSeedream5I2I,
+        model_id: seedreamModel,
         resolution: resolution === "2k" ? "2k" : "1k",
         input_images: files.length,
       };

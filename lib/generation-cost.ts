@@ -44,6 +44,8 @@ export const MODEL_IDS = {
   spicySeedreamEdit: "bytedance/seedream-5.0-pro/edit",
   /** Siray（siray.ai）経由の Seedream 5.0 Pro i2i Spicy */
   sirayWanSeedream5I2I: "bytedance/seedream-5.0-pro-i2i-spicy",
+  /** Siray（siray.ai）経由の Seedream 5.5 i2i Spicy（2026-12-13〜ステップ生成・Spicy の標準） */
+  siraySeedream55I2I: "bytedance/seedream-5.5-i2i-spicy",
   openaiGptImage15: "gpt-image-1.5",
   atlasWan26ImageEdit: "alibaba/wan-2.6/image-edit",
   falFaceSwap: "fal-ai/face-swap",
@@ -69,6 +71,7 @@ const LABELS: Record<string, string> = {
   [MODEL_IDS.flux2TurboEdit]: "FLUX.2 turbo (fal)",
   [MODEL_IDS.spicySeedreamEdit]: "Spicy Seedream 5.0 Pro (SpicyAPI・旧)",
   [MODEL_IDS.sirayWanSeedream5I2I]: "Spicy Seedream 5.0 Pro (Siray)",
+  [MODEL_IDS.siraySeedream55I2I]: "Spicy Seedream 5.5 (Siray)",
   [MODEL_IDS.openaiGptImage15]: "GPT Image 1.5 (OpenAI)",
   [MODEL_IDS.atlasWan26ImageEdit]: "Wan 2.6 編集 (Atlas Cloud)",
   [MODEL_IDS.falFaceSwap]: "face-swap (fal)",
@@ -139,6 +142,11 @@ export function computeGenerationCost(info: GenerationCostInfo): CostResult {
     case MODEL_IDS.sirayWanSeedream5I2I: {
       const base = resolution === "2k" ? 0.09 : 0.045;
       return { usd: round6(base + 0.003 * (inputs - 1)), estimated: false, label };
+    }
+    // Siray Seedream 5.5 i2i Spicy: 1k 階層 $0.02 / 2k 階層 $0.035 per 枚、入力画像は 1 枚目を含めて 1 枚 $0.008
+    case MODEL_IDS.siraySeedream55I2I: {
+      const base = resolution === "2k" ? 0.035 : 0.02;
+      return { usd: round6(base + 0.008 * inputs), estimated: false, label };
     }
     // Siray Wan 3.0 ref2v Spicy: 秒単価 480p $0.045 / 720p $0.09 / 1080p $0.18（入力動画なし）。
     // 公式の料金表に「$0.067/$0.134/$0.269（定価？）」と「$0.045/$0.09/$0.18」の 2 系統が併記されているため、

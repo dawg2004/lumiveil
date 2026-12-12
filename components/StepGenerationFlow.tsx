@@ -27,6 +27,10 @@ import type { AppStep, ChatResponse, ToolType } from "@/types/chat";
 
 type Flux2Quality = "dev" | "turbo";
 const FLUX2_QUALITY_STORAGE_KEY = "lumiveil.step.flux2Quality";
+// Siray Seedream のモデル選択（標準は 5.5、5.0 Pro も選べる）。/api/edit に seedream_model として送る。
+type SeedreamModel = "5.5" | "5.0-pro";
+const SEEDREAM_MODEL_DEFAULT: SeedreamModel = "5.5";
+const SEEDREAM_MODEL_STORAGE_KEY = "lumiveil.step.seedreamModel";
 // Spicy（Seedream 5.0 Pro）はポーリングで結果を待つため、クライアント側の待ち時間を長めにする（サーバー maxDuration は 300 秒）
 const SIRAY_CLIENT_TIMEOUT_MS = 210_000;
 
@@ -220,7 +224,7 @@ const STATE_PROMPTS: Partial<Record<AppStep, string>> = {
   brightness_menu: "明るさの調整方法を選んでください。",
   pose_menu: "ポーズを選んでください。",
   custom_menu: "実行したい加工内容を自由に入力してください。",
-  spicy_menu: "Spicy（Seedream 5.0 Pro）で編集したい内容を入力してください。",
+  spicy_menu: "Spicy（Seedream）で編集したい内容を入力してください。",
   completed: "仕上がりはいかがですか？",
 };
 
@@ -257,6 +261,7 @@ export default function StepGenerationFlow({
   const [spicyPrompt, setSpicyPrompt] = useState("");
   const [backgroundFile, setBackgroundFile] = useState<File | null>(null);
   const [flux2Quality, setFlux2Quality] = useState<Flux2Quality>("dev");
+  const [seedreamModel, setSeedreamModel] = useState<SeedreamModel>(SEEDREAM_MODEL_DEFAULT);
   const [lastTool, setLastTool] = useState<ToolType | null>(null);
   const [beforeStepFile, setBeforeStepFile] = useState<File | null>(null);
   const [sourcePreviewUrl, setSourcePreviewUrl] = useState<string | null>(null);
@@ -276,6 +281,14 @@ export default function StepGenerationFlow({
       }
     } catch {
       // localStorage が使えない場合はデフォルトの dev のままにする
+    }
+    try {
+      const storedSeedream = window.localStorage.getItem(SEEDREAM_MODEL_STORAGE_KEY);
+      if (storedSeedream === "5.5" || storedSeedream === "5.0-pro") {
+        setSeedreamModel(storedSeedream);
+      }
+    } catch {
+      // localStorage が使えない場合はデフォルトの 5.5 のままにする
     }
   }, []);
 
@@ -424,6 +437,15 @@ export default function StepGenerationFlow({
     showRecovery();
   }
 
+  function selectSeedreamModel(value: SeedreamModel) {
+    setSeedreamModel(value);
+    try {
+      window.localStorage.setItem(SEEDREAM_MODEL_STORAGE_KEY, value);
+    } catch {
+      // ignore
+    }
+  }
+
   function backgroundProvider(): "flux2" | "flux2-turbo" {
     return flux2Quality === "turbo" ? "flux2-turbo" : "flux2";
   }
@@ -452,6 +474,7 @@ export default function StepGenerationFlow({
     formData.set("prompt", prompt);
     formData.set("resolution", "1k");
     formData.set("provider", provider);
+    if (provider === "siray-seedream") formData.set("seedream_model", seedreamModel);
     if (file2) formData.set("file2", (await prepareImageForUpload(file2, budget)).file);
     return formData;
   }
@@ -1113,6 +1136,7 @@ export default function StepGenerationFlow({
 
               {chat.state === "beauty_menu" ? (
                 <div className="space-y-4">
+                  <SeedreamModelToggle selected={seedreamModel} onSelect={selectSeedreamModel} />
                   <OptionGroup title="美肌補正" items={MENU.beautyModes} selected={beautyMode} onSelect={(value) => setBeautyMode(value as BeautyMode)} />
                   <ActionButton label={TEXT.runBeauty} onClick={() => void runBeauty()} />
                 </div>
@@ -1120,6 +1144,7 @@ export default function StepGenerationFlow({
 
               {chat.state === "brightness_menu" ? (
                 <div className="space-y-4">
+                  <SeedreamModelToggle selected={seedreamModel} onSelect={selectSeedreamModel} />
                   <OptionGroup title="明るさ" items={MENU.brightnessModes} selected={brightnessMode} onSelect={(value) => setBrightnessMode(value as BrightnessMode)} />
                   <ActionButton label={TEXT.runBrightness} onClick={() => void runBrightness()} />
                 </div>
@@ -1127,6 +1152,7 @@ export default function StepGenerationFlow({
 
               {chat.state === "pose_menu" ? (
                 <div className="space-y-4">
+                  <SeedreamModelToggle selected={seedreamModel} onSelect={selectSeedreamModel} />
                   <OptionGroup title="ポーズ" items={MENU.poseModes} selected={poseMode} onSelect={(value) => setPoseMode(value as PoseMode)} />
                   <ActionButton label={TEXT.runPose} onClick={() => void runPose()} />
                 </div>
@@ -1134,6 +1160,7 @@ export default function StepGenerationFlow({
 
               {chat.state === "custom_menu" ? (
                 <div className="space-y-3">
+                  <SeedreamModelToggle selected={seedreamModel} onSelect={selectSeedreamModel} />
                   <PromptTextarea
                     onChange={setCustomPrompt}
                     placeholder={TEXT.customPromptPlaceholder}
@@ -1145,6 +1172,7 @@ export default function StepGenerationFlow({
 
               {chat.state === "spicy_menu" ? (
                 <div className="space-y-3">
+                  <SeedreamModelToggle selected={seedreamModel} onSelect={selectSeedreamModel} />
                   <PromptTextarea
                     onChange={setSpicyPrompt}
                     placeholder={TEXT.spicyPromptPlaceholder}
@@ -1446,6 +1474,50 @@ function Flux2QualityToggle({
               type="button"
             >
               <span>{item.label}</span>
+              {active ? <span className="text-xs">✓</span> : null}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function SeedreamModelToggle({
+  selected,
+  onSelect,
+}: {
+  selected: SeedreamModel;
+  onSelect: (value: SeedreamModel) => void;
+}) {
+  const items: Array<{ label: string; note: string; value: SeedreamModel }> = [
+    { label: "Seedream 5.5", note: "標準・高速・安い", value: "5.5" },
+    { label: "Seedream 5.0 Pro", note: "従来モデル", value: "5.0-pro" },
+  ];
+
+  return (
+    <div>
+      <p className="mb-2 text-sm font-medium text-stone-300">編集モデル（Seedream）</p>
+      <div className="grid grid-cols-2 gap-2">
+        {items.map((item) => {
+          const active = item.value === selected;
+          return (
+            <button
+              aria-pressed={active}
+              className={
+                "flex items-center justify-between gap-2 rounded-lg border px-3 py-2.5 text-left text-sm transition " +
+                (active
+                  ? "border-[#c9a84c] bg-[#ddc37e] text-stone-950 shadow-[0_6px_18px_-8px_rgba(201,168,76,0.6)]"
+                  : "border-stone-700 bg-stone-950 text-stone-100 hover:border-[#c9a84c]/60 hover:bg-stone-900")
+              }
+              key={item.value}
+              onClick={() => onSelect(item.value)}
+              type="button"
+            >
+              <span className="flex flex-col">
+                <span>{item.label}</span>
+                <span className={"text-[11px] " + (active ? "text-stone-800" : "text-stone-500")}>{item.note}</span>
+              </span>
               {active ? <span className="text-xs">✓</span> : null}
             </button>
           );
