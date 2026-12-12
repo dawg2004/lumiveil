@@ -6,7 +6,7 @@ import { evaluateTabAccess, getRequestIp } from "@/lib/access-control";
 import { MODEL_IDS, buildCostSettings, type GenerationCostInfo } from "@/lib/generation-cost";
 import { creditsForGeneration, insufficientCreditsMessage } from "@/lib/pricing";
 import { costColumnsFromSettings, insertGenerationHistory } from "@/lib/generation-history-insert";
-import { createSirayTask, waitForSirayTask } from "@/lib/siray";
+import { submitSirayTask, waitForSirayTask } from "@/lib/siray";
 
 // Siray（siray.ai）の動画生成。Wan 3.0 ref2v Spicy（参照画像 → 動画）。
 // POST https://api.siray.ai/v1/video/generations → task_id → GET /v1/video/generations/{task_id} をポーリング。
@@ -162,7 +162,7 @@ export async function POST(req: NextRequest) {
     const imageBuffer = Buffer.from(await file.arrayBuffer());
     const imageUrl = await uploadBufferToStorage(imageBuffer, file.type || "image/jpeg", "image");
 
-    const taskId = await createSirayTask(SIRAY_KEY, "video", {
+    const submitted = await submitSirayTask(SIRAY_KEY, "video", {
       model: variant.model,
       prompt,
       images: [imageUrl],
@@ -172,11 +172,13 @@ export async function POST(req: NextRequest) {
       audio_enable: false,
       seed: -1,
     });
-    const resultUrl = await waitForSirayTask(SIRAY_KEY, "video", taskId, {
+    const resultUrl = submitted.taskId
+      ? await waitForSirayTask(SIRAY_KEY, "video", submitted.taskId, {
       timeoutMs: POLL_TIMEOUT_MS,
       firstWaitMs: 5000,
       maxWaitMs: 10_000,
-    });
+    })
+      : (submitted.outputUrl as string);
 
     let url = resultUrl;
     try {

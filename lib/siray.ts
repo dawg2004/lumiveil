@@ -3,7 +3,10 @@
 //
 // 流れ:
 //   1. POST {base}/v1/images/generations/async  または  POST {base}/v1/video/generations
-//      Authorization: Bearer <SIRAY_API_KEY>  →  { code: "success", data: { task_id }, message, fail_code }
+//      Authorization: Bearer <SIRAY_API_KEY>
+//      ドキュメント上は { code: "success", data: { task_id }, message, fail_code } だが、
+//      2026-12-13 時点の実際の応答は { task_id, data: { task_id }, code: 0, message: "" }（code が数値 0、task_id がトップレベルにもある）。
+//      そのため task_id は複数の場所から探し、code は文字列 "success" と数値 0 / 200 の両方を成功として扱う。
 //   2. GET  {base}/v1/images/generations/async/{task_id}  または  GET {base}/v1/video/generations/{task_id}
 //      →  { code, message, data: { status, progress, outputs: [url], fail_code, fail_reason } }
 //      status: NOT_START / SUBMITTED / QUEUED / IN_PROGRESS / FAILURE / SUCCESS
@@ -20,11 +23,15 @@ const SUBMIT_PATH: Record<SirayKind, string> = {
 };
 
 type SirayEnvelope = {
-  code?: string;
+  code?: string | number;
   message?: string;
   fail_code?: string;
+  task_id?: string;
+  id?: string;
+  outputs?: unknown;
   data?: {
     task_id?: string;
+    id?: string;
     status?: string;
     progress?: string;
     outputs?: string[];
@@ -33,12 +40,58 @@ type SirayEnvelope = {
   };
 };
 
+/** Siray の code が成功を表すか。未指定・"success"・"ok"・0・200（文字列含む）を成功とみなす。 */
+function isSiraySuccessCode(code: unknown): boolean {
+  if (code === undefined || code === null || code === "") return true;
+  if (typeof code === "number") return code === 0 || code === 200;
+  if (typeof code === "string") {
+    const c = code.trim().toLowerCase();
+    return c === "success" || c === "ok" || c === "0" || c === "200";
+  }
+  return false;
+}
+
+function asString(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+/** 応答から task_id を探す（data.task_id / トップレベル task_id / data.id / トップレベル id）。 */
+function extractSirayTaskId(parsed: SirayEnvelope): string | null {
+  return (
+    asString(parsed.data?.task_id) ||
+    asString(parsed.task_id) ||
+    asString(parsed.data?.id) ||
+    asString(parsed.id)
+  );
+}
+
+/** 応答に結果 URL が直接入っている場合（同期的に結果が返る場合）に 1 件目を取り出す。 */
+function extractSirayOutput(parsed: SirayEnvelope): string | null {
+  const lists: unknown[] = [parsed.data?.outputs, parsed.outputs];
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      const direct = asString(item);
+      if (direct) return direct;
+      if (item && typeof item === "object") {
+        const url = asString((item as { url?: unknown }).url);
+        if (url) return url;
+      }
+    }
+  }
+  return null;
+}
+
 function sirayErrorMessage(status: number, body: string, fallback: string) {
   let message = fallback;
   try {
-    const parsed = JSON.parse(body) as SirayEnvelope & { error?: string | { message?: string } };
+    const parsed = JSON.parse(body) as SirayEnvelope & { error?: string | { message?: string; code?: string } };
     const nested = typeof parsed.error === "string" ? parsed.error : parsed.error?.message;
-    const detail = parsed.data?.fail_reason || nested || parsed.message || parsed.fail_code || parsed.data?.fail_code;
+    let detail = parsed.data?.fail_reason || nested || parsed.message || parsed.fail_code || parsed.data?.fail_code;
+    // code が成功以外なら、それも分かるように添える
+    if (!isSiraySuccessCode(parsed.code)) {
+      detail = detail ? detail + " (code: " + String(parsed.code) + ")" : "code: " + String(parsed.code);
+    }
     if (detail) message = detail;
   } catch {
     if (body.trim()) message = body;
@@ -47,12 +100,15 @@ function sirayErrorMessage(status: number, body: string, fallback: string) {
   return "Siray APIエラー (" + status + ") " + redacted.slice(0, 240);
 }
 
-/** 生成タスクを投入して task_id を返す。 */
-export async function createSirayTask(
+/** 生成タスクの投入結果。通常は taskId、投入時点で結果まで返った場合は outputUrl が入る。 */
+export type SiraySubmitResult = { taskId: string | null; outputUrl: string | null };
+
+/** 生成タスクを投入する。task_id（または同期的に返った結果 URL）を返す。 */
+export async function submitSirayTask(
   apiKey: string,
   kind: SirayKind,
   body: Record<string, unknown>
-): Promise<string> {
+): Promise<SiraySubmitResult> {
   const response = await fetch(SIRAY_API_BASE + SUBMIT_PATH[kind], {
     method: "POST",
     headers: {
@@ -73,10 +129,30 @@ export async function createSirayTask(
   } catch {
     throw new Error(sirayErrorMessage(response.status, text, "タスクの作成に失敗しました。"));
   }
-  if (parsed.code !== "success" || !parsed.data?.task_id) {
-    throw new Error(sirayErrorMessage(response.status, text, "task_id が返りませんでした。"));
+  if (!parsed || typeof parsed !== "object") {
+    throw new Error(sirayErrorMessage(response.status, text, "タスクの作成に失敗しました。"));
   }
-  return parsed.data.task_id;
+
+  const taskId = extractSirayTaskId(parsed);
+  if (taskId) return { taskId, outputUrl: null };
+
+  // task_id が無くても、結果 URL が直接返っていればそれを使う
+  const outputUrl = extractSirayOutput(parsed);
+  if (outputUrl && isSiraySuccessCode(parsed.code)) return { taskId: null, outputUrl };
+
+  // HTTP 200 でもエラー内容が返っている場合は、Siray のメッセージ・code を表示する
+  throw new Error(sirayErrorMessage(response.status, text, "task_id が返りませんでした。"));
+}
+
+/** 生成タスクを投入して task_id を返す（結果 URL が直接返った場合はエラーにする旧形式。互換用）。 */
+export async function createSirayTask(
+  apiKey: string,
+  kind: SirayKind,
+  body: Record<string, unknown>
+): Promise<string> {
+  const result = await submitSirayTask(apiKey, kind, body);
+  if (result.taskId) return result.taskId;
+  throw new Error("Siray から task_id が返りませんでした。");
 }
 
 /** タスクが完了するまでポーリングし、成果物（1 件目）の URL を返す。 */
@@ -115,18 +191,16 @@ export async function waitForSirayTask(
     } catch {
       throw new Error(sirayErrorMessage(response.status, text, "タスク情報を読み取れませんでした。"));
     }
-    const data = parsed.data;
-    if (!data) {
-      throw new Error(sirayErrorMessage(response.status, text, "タスク情報を取得できませんでした。"));
-    }
-
-    const status = (data.status ?? "").toUpperCase();
+    // ステータス情報は data の中が基本だが、トップレベルに直接入っている場合にも対応する
+    const data = (parsed.data && typeof parsed.data === "object" ? parsed.data : (parsed as SirayEnvelope["data"])) ?? {};
+    const status = String(data.status ?? "").toUpperCase();
     if (status === "SUCCESS") {
-      const output = data.outputs?.find((item) => typeof item === "string" && item);
+      const output = extractSirayOutput(parsed);
       if (!output) throw new Error("Siray の結果URLを取得できませんでした。");
       return output;
     }
-    if (status === "FAILURE") {
+    if (status === "FAILURE" || status === "FAILED") {
+      // 失敗理由が URL になっていることはない想定だが、理由が空なら code だけ表示する
       const detail = [data.fail_code, data.fail_reason].filter(Boolean).join(": ");
       throw new Error(detail ? "Siray の生成に失敗しました。(" + detail + ")" : "Siray の生成に失敗しました。");
     }
