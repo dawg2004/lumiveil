@@ -5,7 +5,8 @@ import { TOPUP_PACKS, type TopupPackId } from "@/lib/credit-packs";
 import { createClient } from "@/lib/supabase";
 import { type CSSProperties, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { GATED_TABS } from "@/lib/access-control";
-import { editTabCredits, faceswapCredits, textToImageCredits, videoTabCredits } from "@/lib/pricing";
+import { creditsForGeneration, editTabCredits, faceswapCredits, textToImageCredits, videoTabCredits } from "@/lib/pricing";
+import { MODEL_IDS } from "@/lib/generation-cost";
 import {
   BACKGROUND_COMPOSITE_PROMPT,
   BACKGROUND_PRESET_LABELS,
@@ -18,6 +19,8 @@ type TabId = "generate" | "avatar" | "mosaic" | "edit" | "faceswap" | "video" | 
 type MosaicBox = { x: number; y: number; width: number; height: number };
 type ImageSize = { width: number; height: number };
 type MosaicMode = "blur" | "gaussian" | "simple";
+type MosaicPrecision = "standard" | "precise";
+type MosaicTargetId = "genitals" | "nipples" | "buttocks" | "face";
 type VideoModel = "grok" | "grok_v15" | "seedance" | "atlas_turbo" | "atlas_wan26" | "atlas_wan26_flash" | "siray_wan30";
 
 // 非同期 API 経由の動画モデル（Atlas Cloud / Siray）。endpoint はそれぞれの API ルート。
@@ -69,6 +72,15 @@ const VALID_TAB_IDS = new Set<TabId>([
 ]);
 
 const AREAS = ["顔全体", "目元のみ", "口元のみ"] as const;
+// 高精度（AI）モザイクの隠す対象。サーバー側 lib/mosaic-detect.ts の許可リストと一致させる。
+const MOSAIC_TARGET_OPTIONS: { id: MosaicTargetId; label: string }[] = [
+  { id: "genitals", label: "性器" },
+  { id: "nipples", label: "乳首・乳輪" },
+  { id: "buttocks", label: "お尻・肛門" },
+  { id: "face", label: "顔" },
+];
+// 高精度モード 1 回のクレジット（実費 $0.05 ごとに 1 クレジット・最低 1。サーバー側 app/api/mosaic/route.ts と同じ関数で計算）
+const MOSAIC_PRECISE_CREDITS = creditsForGeneration({ model_id: MODEL_IDS.mosaicAiDetect });
 const STRENGTHS = ["弱", "中", "強", "最強"] as const;
 const NUDGE_STEP = 2;
 const RESIZE_STEP = 4;
@@ -223,6 +235,8 @@ export default function Home() {
   const [mosaicStrength, setMosaicStrength] = useState<(typeof STRENGTHS)[number]>("中");
   const [mosaicStage, setMosaicStage] = useState("");
   const [mosaicLoading, setMosaicLoading] = useState(false);
+  const [mosaicPrecision, setMosaicPrecision] = useState<MosaicPrecision>("standard");
+  const [mosaicTargets, setMosaicTargets] = useState<MosaicTargetId[]>(["genitals", "nipples"]);
 
   const [avatarName, setAvatarName] = useState("");
   const [avatarFiles, setAvatarFiles] = useState<File[]>([]);
@@ -482,11 +496,19 @@ export default function Home() {
 
   const runMosaic = useCallback(
     async (mode: MosaicMode) => {
-      if (!mosaicSrc || !mosaicBox) return;
+      if (!mosaicSrc) return;
+      const precise = mosaicPrecision === "precise";
+      if (precise && mosaicTargets.length === 0) {
+        setMosaicStage("隠す対象を1つ以上選んでください。");
+        return;
+      }
+      if (!precise && !mosaicBox) return;
 
       setMosaicLoading(true);
       setMosaicStage(
-        mode === "blur"
+        precise
+          ? "AI が隠す部位を検出してモザイクをかけています（10〜20秒ほど）..."
+          : mode === "blur"
           ? "ブラー加工中..."
           : mode === "gaussian"
             ? "ガウス加工中..."
@@ -517,15 +539,20 @@ export default function Home() {
         const formData = new FormData();
         formData.append("file", file);
         formData.append("mode", modeMap[mode]);
-        formData.append("boxMode", "region");
-        formData.append("x", String(mosaicBox.x));
-        formData.append("y", String(mosaicBox.y));
-        formData.append("width", String(mosaicBox.width));
-        formData.append("height", String(mosaicBox.height));
-        formData.append("scope", scope);
+        formData.append("precision", mosaicPrecision);
         formData.append("strength", strengthMap[mosaicStrength]);
+        if (precise) {
+          formData.append("targets", mosaicTargets.join(","));
+        } else if (mosaicBox) {
+          formData.append("boxMode", "region");
+          formData.append("x", String(mosaicBox.x));
+          formData.append("y", String(mosaicBox.y));
+          formData.append("width", String(mosaicBox.width));
+          formData.append("height", String(mosaicBox.height));
+          formData.append("scope", scope);
+        }
 
-        if (mosaicRegions) {
+        if (!precise && mosaicBox && mosaicRegions) {
           const polygon =
             mosaicArea === "顔全体"
               ? buildAdjustedPolygon(mosaicRegions.facePolygon, mosaicRegions.faceBox, mosaicBox)
@@ -559,7 +586,7 @@ export default function Home() {
         setMosaicLoading(false);
       }
     },
-    [buildAdjustedPolygon, mosaicArea, mosaicBox, mosaicRegions, mosaicSrc, mosaicStrength, getAuthToken]
+    [buildAdjustedPolygon, mosaicArea, mosaicBox, mosaicPrecision, mosaicRegions, mosaicSrc, mosaicStrength, mosaicTargets, getAuthToken]
   );
 
   const loadFavorites = useCallback(async () => {
@@ -2960,7 +2987,7 @@ export default function Home() {
                 {mosaicSrc ? (
                   <div style={{ marginTop: 14, position: "relative", background: "#000", borderRadius: 12, overflow: "hidden" }}>
                     <img src={mosaicSrc} alt="preview" style={{ width: "100%", maxHeight: 480, objectFit: "contain", display: "block" }} />
-                    {mosaicBox && mosaicImageSize ? (
+                    {mosaicPrecision === "standard" && mosaicBox && mosaicImageSize ? (
                       <div
                         style={{
                           position: "absolute",
@@ -3018,6 +3045,62 @@ export default function Home() {
 
               <div style={{ ...panelStyle, display: "flex", flexDirection: "column", gap: 16 }}>
                 <div>
+                  <div style={sectionLabelStyle}>モード</div>
+                  <div style={buttonRowStyle}>
+                    <button
+                      onClick={() => {
+                        setMosaicPrecision("standard");
+                        setMosaicImage(null);
+                      }}
+                      style={choiceButtonStyle(mosaicPrecision === "standard")}
+                    >
+                      無料（標準）
+                    </button>
+                    <button
+                      onClick={() => {
+                        setMosaicPrecision("precise");
+                        setMosaicImage(null);
+                      }}
+                      style={choiceButtonStyle(mosaicPrecision === "precise")}
+                    >
+                      高精度（AI）· {MOSAIC_PRECISE_CREDITS}クレジット
+                    </button>
+                  </div>
+                  <div style={{ marginTop: 6, fontSize: 11, color: "#6a6258" }}>
+                    {mosaicPrecision === "standard"
+                      ? "0クレジット。顔の検出枠に合わせてモザイク・ブラーをかけます。"
+                      : "AI が画像から隠す部位を自動で検出してピクセルモザイクをかけます。検出できなかった場合はクレジットを消費しません。"}
+                  </div>
+                </div>
+
+                {mosaicPrecision === "precise" ? (
+                  <div>
+                    <div style={sectionLabelStyle}>隠す対象</div>
+                    <div style={buttonRowStyle}>
+                      {MOSAIC_TARGET_OPTIONS.map(option => {
+                        const active = mosaicTargets.includes(option.id);
+                        return (
+                          <button
+                            key={option.id}
+                            onClick={() => {
+                              setMosaicTargets(current =>
+                                current.includes(option.id) ? current.filter(id => id !== option.id) : [...current, option.id]
+                              );
+                              setMosaicImage(null);
+                            }}
+                            style={choiceButtonStyle(active)}
+                          >
+                            {active ? "✓ " : ""}
+                            {option.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : null}
+
+                {mosaicPrecision === "standard" ? (
+                <div>
                   <div style={sectionLabelStyle}>加工範囲</div>
                   <div style={buttonRowStyle}>
                     {AREAS.map(area => (
@@ -3035,6 +3118,7 @@ export default function Home() {
                     ))}
                   </div>
                 </div>
+                ) : null}
 
                 <div>
                   <div style={sectionLabelStyle}>強度</div>
@@ -3047,6 +3131,7 @@ export default function Home() {
                   </div>
                 </div>
 
+                {mosaicPrecision === "standard" ? (
                 <div style={{ padding: 12, borderRadius: 10, background: "rgba(0,0,0,0.04)", border: "1px solid #a89e8e" }}>
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, marginBottom: 10 }}>
                     <div>
@@ -3082,7 +3167,23 @@ export default function Home() {
                     </button>
                   </div>
                 </div>
+                ) : null}
 
+                {mosaicPrecision === "precise" ? (
+                  <div>
+                    <div style={sectionLabelStyle}>実行</div>
+                    <button
+                      onClick={() => void runMosaic("simple")}
+                      style={{ ...actionButtonStyle, width: "100%" }}
+                      disabled={!mosaicSrc || mosaicTargets.length === 0 || mosaicLoading}
+                    >
+                      AI でモザイクをかける
+                    </button>
+                    <div style={{ marginTop: 8, fontSize: 11, color: "#6a6258" }}>
+                      推定コスト: {MOSAIC_PRECISE_CREDITS}クレジット（検出できなかった場合は消費しません）
+                    </div>
+                  </div>
+                ) : (
                 <div>
                   <div style={sectionLabelStyle}>エフェクト</div>
                   <div style={{ fontSize: 11, color: "#6a6258", marginBottom: 8 }}>自動モザイクは顔の輪郭に沿って広めに隠します。</div>
@@ -3097,8 +3198,9 @@ export default function Home() {
                       自動モザイク
                     </button>
                   </div>
-                  <div style={{ marginTop: 8, fontSize: 11, color: "#6a6258" }}>推定コスト: 1クレジット</div>
+                  <div style={{ marginTop: 8, fontSize: 11, color: "#6a6258" }}>推定コスト: 無料（0クレジット）</div>
                 </div>
+                )}
 
                 <button onClick={resetMosaic} style={{ ...smallButtonStyle, width: "100%" }}>
                   リセット
