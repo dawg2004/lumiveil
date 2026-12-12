@@ -13,6 +13,7 @@ import {
 
 import { detectFirstFace, type FaceBox } from "@/lib/faceDetector";
 import { flux2Credits, siraySeedreamCredits } from "@/lib/pricing";
+import { saveFileAs } from "@/lib/save-file";
 import {
   BACKGROUND_COMPOSITE_PROMPT,
   BACKGROUND_PRESET_LABELS,
@@ -25,6 +26,11 @@ import {
   SINGLE_UPLOAD_BUDGET_BYTES,
 } from "@/lib/prepare-upload-image";
 import type { AppStep, ChatResponse, ToolType } from "@/types/chat";
+
+// 表示モード：チャット形式（従来）／シンプル表示（スマホ向け・案A）。選んだ方はブラウザに保存する。
+type ViewMode = "chat" | "simple";
+const VIEW_MODE_STORAGE_KEY = "lumiveil.step.viewMode";
+const VIEW_MODE_DEFAULT: ViewMode = "chat";
 
 type Flux2Quality = "dev" | "turbo";
 const FLUX2_QUALITY_STORAGE_KEY = "lumiveil.step.flux2Quality";
@@ -229,6 +235,31 @@ const STATE_PROMPTS: Partial<Record<AppStep, string>> = {
   completed: "仕上がりはいかがですか？",
 };
 
+const SIMPLE_VIEW_CSS = `
+  /* ページ側の「* { padding: 0; margin: 0 }」が Tailwind の余白より優先されるため、シンプル表示では余白をここで指定し直す */
+  .step-simple button:not(.ss-plain) { padding: 10px 14px; }
+  .step-simple button.ss-tool { padding: 16px; }
+  .step-simple button.ss-seg { padding: 0 12px; }
+  .step-simple textarea { padding: 12px; }
+  .step-simple summary { padding: 0 12px; }
+  .step-simple .ss-card { padding: 16px; }
+  .step-simple .ss-sub { padding: 12px; }
+  .step-simple p.mb-2 { margin-bottom: 8px; }
+  .step-simple .space-y-4 > * + * { margin-top: 16px; }
+  .step-simple .space-y-3 > * + * { margin-top: 12px; }
+  .step-simple label { padding: 28px 16px; }
+  .step-simple, .step-simple [class~="mx-auto"], .step-view-toggle { margin-left: auto; margin-right: auto; }
+  .step-view-toggle { margin-bottom: 16px; }
+  .step-view-toggle .ss-seg-btn { padding: 0 12px; }
+  .step-cta-bar { margin-top: 4px; }
+  .step-cta-spacer { display: none; }
+  @media (max-width: 680px) {
+    .step-cta-bar { position: fixed; left: 0; right: 0; bottom: calc(60px + env(safe-area-inset-bottom)); z-index: 60; margin-top: 0; padding: 14px 12px 10px; background: linear-gradient(0deg, #071e28 65%, rgba(7,30,40,0)); }
+    .step-cta-spacer { display: block; height: 96px; }
+    .step-simple[data-embedded="false"] .step-cta-bar { bottom: env(safe-area-inset-bottom); }
+  }
+`;
+
 export default function StepGenerationFlow({
   embedded = false,
   initialFile = null,
@@ -273,8 +304,17 @@ export default function StepGenerationFlow({
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const historyIdRef = useRef(0);
   const feedRef = useRef<HTMLDivElement | null>(null);
+  const [viewMode, setViewMode] = useState<ViewMode>(VIEW_MODE_DEFAULT);
 
   useEffect(() => {
+    try {
+      const storedViewMode = window.localStorage.getItem(VIEW_MODE_STORAGE_KEY);
+      if (storedViewMode === "chat" || storedViewMode === "simple") {
+        setViewMode(storedViewMode);
+      }
+    } catch {
+      // localStorage が使えない場合はチャット形式のままにする
+    }
     try {
       const stored = window.localStorage.getItem(FLUX2_QUALITY_STORAGE_KEY);
       if (stored === "dev" || stored === "turbo") {
@@ -978,6 +1018,360 @@ export default function StepGenerationFlow({
     });
   }
 
+  function selectViewMode(value: ViewMode) {
+    setViewMode(value);
+    try {
+      window.localStorage.setItem(VIEW_MODE_STORAGE_KEY, value);
+    } catch {
+      // ignore
+    }
+  }
+
+  // シンプル表示用：加工メニューに戻る（回復ダイアログの「処理を分けて実行」と同じ、画面上だけの切り替え）
+  function backToToolMenu() {
+    setChat((current) => ({
+      ...current,
+      state: "photo_uploaded_menu",
+      message: undefined,
+      session: { ...current.session, step: "photo_uploaded_menu", selectedTool: undefined },
+    }));
+  }
+
+  async function handleSaveResult() {
+    const url = chat.session.resultImageUrl;
+    if (!url) return;
+    try {
+      await saveFileAs(url, sourceFile?.name, "step-result.jpg");
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") return;
+      window.alert(error instanceof Error ? error.message : "保存に失敗しました。");
+    }
+  }
+
+  const seedreamCredits = siraySeedreamCredits(seedreamModel);
+  const backgroundCredits = flux2Credits(flux2Quality);
+  const compositeCredits = flux2Credits(flux2Quality, 2);
+
+  function toolCreditNote(tool: ToolType): string {
+    if (tool === "mosaic") return "無料";
+    if (tool === "background") return `${backgroundCredits}クレジット`;
+    if (tool === "composite") return `${compositeCredits}クレジット`;
+    return `${seedreamCredits}クレジット`;
+  }
+
+  const photoUrl = sourcePreviewUrl || chat.session.sourceImageUrl || null;
+  const isCompleted = chat.state === "completed";
+  const selectedToolItem = MENU.tools.find((item) => item.tool === chat.session.selectedTool) ?? null;
+
+  // 画面下に固定する実行ボタン（チャット形式の各ボタンと同じ関数を呼ぶ）
+  const simpleCta: { label: string; creditNote: string; disabled: boolean; onClick: () => void } | null = (() => {
+    const idle = !busyLabel && !!sourceFile;
+    switch (chat.state) {
+      case "mosaic_menu":
+        return { label: TEXT.runMosaic, creditNote: "無料", disabled: !idle, onClick: () => void runMosaic() };
+      case "beauty_menu":
+        return { label: TEXT.runBeauty, creditNote: `${seedreamCredits}クレジット`, disabled: !idle, onClick: () => void runBeauty() };
+      case "brightness_menu":
+        return { label: TEXT.runBrightness, creditNote: `${seedreamCredits}クレジット`, disabled: !idle, onClick: () => void runBrightness() };
+      case "pose_menu":
+        return { label: TEXT.runPose, creditNote: `${seedreamCredits}クレジット`, disabled: !idle, onClick: () => void runPose() };
+      case "custom_menu":
+        return { label: TEXT.runCustom, creditNote: `${seedreamCredits}クレジット`, disabled: !idle || !customPrompt.trim(), onClick: () => void runCustom() };
+      case "spicy_menu":
+        return { label: TEXT.runSpicy, creditNote: `${seedreamCredits}クレジット`, disabled: !idle || !spicyPrompt.trim(), onClick: () => void runSpicy() };
+      case "waiting_background_confirm":
+        return { label: TEXT.go, creditNote: `${compositeCredits}クレジット`, disabled: !idle || !backgroundFile, onClick: () => void runBackgroundComposite() };
+      default:
+        return null;
+    }
+  })();
+
+  const simpleView = (
+    <div className="step-simple mx-auto flex max-w-2xl flex-col gap-4" data-embedded={embedded ? "true" : "false"}>
+
+      <div className="flex items-center justify-between gap-3">
+        <p className="text-base font-semibold text-stone-50">
+          {chat.state === "waiting_user_photo" ? "① 写真を選ぶ" : isCompleted ? "完成" : selectedToolItem && chat.state !== "photo_uploaded_menu" ? `${selectedToolItem.icon} ${selectedToolItem.label}` : "加工を選ぶ"}
+        </p>
+        <button
+          className="min-h-[44px] rounded-lg border border-stone-700 px-3 text-sm text-stone-200 transition hover:border-[#c9a84c]/60 hover:bg-stone-800"
+          onClick={() => {
+            resetAllLocalState();
+            void postChat({ event: "reset_session" });
+          }}
+          type="button"
+        >
+          {TEXT.newSession}
+        </button>
+      </div>
+
+      {/* 写真エリア */}
+      {chat.state === "waiting_user_photo" ? (
+        <UploadCard label={TEXT.userPhoto} accept="image/*" onChange={handleSourceImageChange} />
+      ) : (
+        <div className="relative overflow-hidden rounded-2xl border border-stone-700/70 bg-stone-950">
+          {isCompleted && chat.session.resultImageUrl ? (
+            chat.session.sourceImageUrl ? (
+              <CompareSlider
+                afterLabel={TEXT.afterLabel}
+                afterSrc={chat.session.resultImageUrl}
+                beforeLabel={TEXT.beforeLabel}
+                beforeSrc={chat.session.sourceImageUrl}
+                imageClassName="h-[44dvh]"
+                onRatioChange={setCompareRatio}
+                ratio={compareRatio}
+              />
+            ) : (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img alt={TEXT.resultImage} className="max-h-[32rem] w-full object-contain" src={chat.session.resultImageUrl} />
+            )
+          ) : chat.state === "mosaic_menu" && photoUrl && faceBox && sourceImageSize ? (
+            <SourcePreview faceBox={faceBox} imageSize={sourceImageSize} maxHeightCss="40dvh" onFaceBoxChange={setFaceBox} src={photoUrl} />
+          ) : photoUrl ? (
+            // eslint-disable-next-line @next/next/no-img-element
+            <img alt={TEXT.sourceImage} className="max-h-[32dvh] w-full object-contain" src={photoUrl} />
+          ) : (
+            <div className="px-4 py-16 text-center text-sm text-stone-500">写真を読み込み中...</div>
+          )}
+          {busyLabel ? (
+            <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 bg-stone-950/75 backdrop-blur-sm">
+              <span className="flex gap-1.5">
+                <span className="h-2.5 w-2.5 animate-bounce rounded-full bg-[#c9a84c] [animation-delay:-0.3s]" />
+                <span className="h-2.5 w-2.5 animate-bounce rounded-full bg-[#c9a84c] [animation-delay:-0.15s]" />
+                <span className="h-2.5 w-2.5 animate-bounce rounded-full bg-[#c9a84c]" />
+              </span>
+              <span className="px-6 text-center text-sm text-stone-100">{busyLabel}</span>
+            </div>
+          ) : null}
+        </div>
+      )}
+
+      {chat.state === "mosaic_menu" ? (
+        <p className="-mt-2 text-sm text-stone-400">{TEXT.faceGuide}ドラッグで動かし、右下の■で大きさを変えられます。</p>
+      ) : null}
+
+      {/* 加工メニュー（大きなカード） */}
+      {chat.state === "photo_uploaded_menu" ? (
+        <div className="grid grid-cols-2 gap-3">
+          {MENU.tools.map((item) => (
+            <button
+              className={
+                "ss-tool relative flex min-h-[104px] flex-col justify-between rounded-2xl border text-left transition active:scale-[0.98] " +
+                (item.tool === "spicy"
+                  ? "border-rose-900/70 bg-gradient-to-br from-rose-950 to-stone-950 text-rose-100"
+                  : "border-stone-700 bg-stone-950 text-stone-100 hover:border-[#c9a84c]/60 hover:bg-stone-900")
+              }
+              key={item.tool}
+              onClick={() => void selectTool(item.tool, `${item.icon} ${item.label}`)}
+              type="button"
+            >
+              <span className="text-2xl leading-none">{item.icon}</span>
+              <span>
+                <span className="block text-[15px] font-semibold">{item.label}</span>
+                <span className="mt-0.5 block text-[13px] text-stone-400">{toolCreditNote(item.tool)}</span>
+              </span>
+            </button>
+          ))}
+        </div>
+      ) : null}
+
+      {chat.state !== "photo_uploaded_menu" && chat.state !== "waiting_user_photo" && chat.state !== "completed" && chat.state !== "processing" ? (
+        <button
+          className="-mt-1 min-h-[44px] self-start rounded-lg px-1 text-sm text-[#c9a84c] hover:underline"
+          onClick={backToToolMenu}
+          type="button"
+        >
+          ← 加工メニューに戻る
+        </button>
+      ) : null}
+
+      {/* 各加工のオプション */}
+      {chat.state === "mosaic_menu" ? (
+        <div className="space-y-4 ss-card rounded-2xl border border-stone-700/70 bg-stone-900/90">
+          <OptionGroup title="範囲" items={MENU.mosaicScopes} selected={mosaicScope} onSelect={(value) => handleScopeChange(value as MosaicScope)} />
+          <OptionGroup title="種類" items={MENU.mosaicStyles} selected={mosaicStyle} onSelect={(value) => setMosaicStyle(value as MosaicStyle)} />
+          <OptionGroup title="強度" items={MENU.mosaicStrengths} selected={mosaicStrength} onSelect={(value) => setMosaicStrength(value as MosaicStrength)} />
+          <details className="rounded-lg border border-stone-800 bg-stone-950">
+            <summary className="flex min-h-[44px] cursor-pointer items-center px-3 text-sm font-medium text-stone-200">{TEXT.adjustBox}（ボタンで微調整）</summary>
+            <div className="ss-sub border-t border-stone-800">
+              <div className="mb-3 flex justify-end">
+                <ActionButton label={TEXT.detectAgain} onClick={() => void redetectFace()} muted />
+              </div>
+              <div className="grid gap-4 sm:grid-cols-2">
+                <div>
+                  <p className="mb-2 text-sm text-stone-400">{TEXT.moveBox}</p>
+                  <div className="grid grid-cols-3 gap-2">
+                    <span />
+                    <MiniButton label={TEXT.moveUp} onClick={() => nudgeFaceBox(0, -12)} />
+                    <span />
+                    <MiniButton label={TEXT.moveLeft} onClick={() => nudgeFaceBox(-12, 0)} />
+                    <MiniButton label={TEXT.moveDown} onClick={() => nudgeFaceBox(0, 12)} />
+                    <MiniButton label={TEXT.moveRight} onClick={() => nudgeFaceBox(12, 0)} />
+                  </div>
+                </div>
+                <div>
+                  <p className="mb-2 text-sm text-stone-400">{TEXT.resizeBox}</p>
+                  <div className="grid grid-cols-2 gap-2">
+                    <MiniButton label={TEXT.shrinkBox} onClick={() => resizeFaceBox(-18)} />
+                    <MiniButton label={TEXT.growBox} onClick={() => resizeFaceBox(18)} />
+                  </div>
+                </div>
+              </div>
+            </div>
+          </details>
+        </div>
+      ) : null}
+
+      {chat.state === "background_menu" ? (
+        <div className="grid gap-3 ss-card rounded-2xl border border-stone-700/70 bg-stone-900/90">
+          <Flux2QualityToggle selected={flux2Quality} onSelect={selectFlux2Quality} />
+          <p className="text-sm text-stone-400">タップするとすぐ実行します（{backgroundCredits}クレジット）。</p>
+          <div className="grid grid-cols-2 gap-3">
+            {([
+              ["studio", "フォトスタジオ風", TEXT.processStudio],
+              ["hotel", "ホテルラウンジ風", TEXT.processHotel],
+              ["park", "公園", TEXT.processPark],
+              ["luxury", "室内ラグジュアリー風", TEXT.processLuxury],
+            ] as const).map(([preset, label, processLabel]) => (
+              <button
+                className="min-h-[72px] rounded-2xl border border-stone-700 bg-stone-950 px-3 text-[15px] font-semibold text-stone-100 transition hover:border-[#c9a84c]/60 hover:bg-stone-900 active:scale-[0.98] disabled:opacity-50"
+                disabled={!!busyLabel}
+                key={preset}
+                onClick={() => void runBackgroundPreset(preset, processLabel)}
+                type="button"
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <ActionButton
+            label="背景を合成する（背景写真を選ぶ）"
+            onClick={() => {
+              pushTurn("背景を合成する");
+              setChat((current) => ({
+                ...current,
+                state: "waiting_background_photo",
+                message: "背景にしたい画像をアップロードしてください。",
+                session: { ...current.session, step: "waiting_background_photo" },
+              }));
+            }}
+            muted
+          />
+        </div>
+      ) : null}
+
+      {chat.state === "waiting_background_photo" ? (
+        <div className="grid gap-3 ss-card rounded-2xl border border-stone-700/70 bg-stone-900/90">
+          <Flux2QualityToggle selected={flux2Quality} onSelect={selectFlux2Quality} />
+          <UploadCard label={TEXT.backgroundPhoto} accept="image/*" onChange={handleBackgroundImageChange} />
+        </div>
+      ) : null}
+
+      {chat.state === "waiting_background_confirm" ? (
+        <div className="grid gap-3 ss-card rounded-2xl border border-stone-700/70 bg-stone-900/90">
+          <Flux2QualityToggle selected={flux2Quality} onSelect={selectFlux2Quality} />
+          <p className="text-sm text-stone-300">背景写真を受け取りました。「Go!」で合成します。</p>
+          <ActionButton
+            label={TEXT.revise}
+            onClick={() => {
+              pushTurn(TEXT.revise);
+              void postChat({ event: "tool_selected", tool: "background" });
+            }}
+            muted
+          />
+        </div>
+      ) : null}
+
+      {chat.state === "beauty_menu" ? (
+        <div className="space-y-4 ss-card rounded-2xl border border-stone-700/70 bg-stone-900/90">
+          <SeedreamModelToggle selected={seedreamModel} onSelect={selectSeedreamModel} />
+          <OptionGroup title="美肌補正" items={MENU.beautyModes} selected={beautyMode} onSelect={(value) => setBeautyMode(value as BeautyMode)} />
+        </div>
+      ) : null}
+
+      {chat.state === "brightness_menu" ? (
+        <div className="space-y-4 ss-card rounded-2xl border border-stone-700/70 bg-stone-900/90">
+          <SeedreamModelToggle selected={seedreamModel} onSelect={selectSeedreamModel} />
+          <OptionGroup title="明るさ" items={MENU.brightnessModes} selected={brightnessMode} onSelect={(value) => setBrightnessMode(value as BrightnessMode)} />
+        </div>
+      ) : null}
+
+      {chat.state === "pose_menu" ? (
+        <div className="space-y-4 ss-card rounded-2xl border border-stone-700/70 bg-stone-900/90">
+          <SeedreamModelToggle selected={seedreamModel} onSelect={selectSeedreamModel} />
+          <OptionGroup title="ポーズ" items={MENU.poseModes} selected={poseMode} onSelect={(value) => setPoseMode(value as PoseMode)} />
+        </div>
+      ) : null}
+
+      {chat.state === "custom_menu" ? (
+        <div className="space-y-3 ss-card rounded-2xl border border-stone-700/70 bg-stone-900/90">
+          <SeedreamModelToggle selected={seedreamModel} onSelect={selectSeedreamModel} />
+          <PromptTextarea onChange={setCustomPrompt} placeholder={TEXT.customPromptPlaceholder} value={customPrompt} />
+        </div>
+      ) : null}
+
+      {chat.state === "spicy_menu" ? (
+        <div className="space-y-3 ss-card rounded-2xl border border-stone-700/70 bg-stone-900/90">
+          <SeedreamModelToggle selected={seedreamModel} onSelect={selectSeedreamModel} />
+          <PromptTextarea onChange={setSpicyPrompt} placeholder={TEXT.spicyPromptPlaceholder} value={spicyPrompt} />
+        </div>
+      ) : null}
+
+      {/* 完成後：保存・続けて加工 */}
+      {isCompleted ? (
+        <div className="grid gap-3">
+          <div className="grid grid-cols-2 gap-3">
+            <ActionButton label="この加工をやり直す（設定を調整）" onClick={() => void handleCompletedAdjust()} muted />
+            <ActionButton label="結果にもう一度修正をかける" onClick={() => void handleCompletedRevise()} muted />
+          </div>
+        </div>
+      ) : null}
+
+      {simpleCta || isCompleted ? <div className="step-cta-spacer" /> : null}
+      {simpleCta ? (
+        <div className="step-cta-bar">
+          <button
+            className="flex min-h-[56px] w-full items-center justify-center gap-2.5 rounded-2xl text-[17px] font-bold transition active:scale-[0.99] disabled:cursor-not-allowed"
+            disabled={simpleCta.disabled}
+            onClick={simpleCta.onClick}
+            style={
+              simpleCta.disabled
+                ? { background: "#3a4a4f", color: "#9ba8ae" }
+                : { background: "linear-gradient(180deg,#d6b65a,#c9a84c)", color: "#071e28", boxShadow: "0 10px 26px -10px rgba(201,168,76,0.7)" }
+            }
+            type="button"
+          >
+            {simpleCta.label}
+            <span className="rounded-full bg-black/15 px-2.5 py-0.5 text-[13px] font-semibold">{simpleCta.creditNote}</span>
+          </button>
+        </div>
+      ) : null}
+      {isCompleted ? (
+        <div className="step-cta-bar">
+          <div className="grid grid-cols-2 gap-3">
+            <button
+              className="min-h-[56px] rounded-2xl border border-[#c9a84c]/60 text-[16px] font-semibold text-[#c9a84c] transition active:scale-[0.99] disabled:opacity-50"
+              disabled={!chat.session.resultImageUrl}
+              onClick={() => void handleSaveResult()}
+              style={{ background: "rgba(7,30,40,0.9)" }}
+              type="button"
+            >
+              保存・共有
+            </button>
+            <button
+              className="min-h-[56px] rounded-2xl text-[16px] font-bold transition active:scale-[0.99]"
+              onClick={() => void handleCompletedContinue()}
+              style={{ background: "linear-gradient(180deg,#d6b65a,#c9a84c)", color: "#071e28", boxShadow: "0 10px 26px -10px rgba(201,168,76,0.7)" }}
+              type="button"
+            >
+              続けて加工
+            </button>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+
   return (
     <div
       className={
@@ -986,6 +1380,7 @@ export default function StepGenerationFlow({
           : "min-h-screen bg-stone-950 bg-[radial-gradient(circle_at_top,rgba(201,168,76,0.1),transparent_60%)] px-4 py-8 text-stone-100 sm:px-6"
       }
     >
+      <style>{SIMPLE_VIEW_CSS}</style>
       {!embedded ? (
         <div className="mx-auto mb-6 flex max-w-2xl items-center justify-between gap-4">
           <div>
@@ -1001,6 +1396,32 @@ export default function StepGenerationFlow({
         </div>
       ) : null}
 
+      <div className="step-view-toggle mx-auto flex max-w-2xl items-center justify-between gap-3">
+        <span className="text-sm text-stone-400">表示</span>
+        <div aria-label="表示モード" className="grid flex-1 grid-cols-2 rounded-xl border border-stone-700 bg-stone-950 p-1 sm:max-w-xs" role="group">
+          {([
+            ["chat", "チャット形式"],
+            ["simple", "シンプル表示"],
+          ] as const).map(([value, label]) => (
+            <button
+              aria-pressed={viewMode === value}
+              className={
+                "ss-seg-btn min-h-[44px] rounded-lg text-sm font-medium transition " +
+                (viewMode === value ? "bg-[#c9a84c] text-stone-950" : "text-stone-300 hover:bg-stone-900")
+              }
+              key={value}
+              onClick={() => selectViewMode(value)}
+              type="button"
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {viewMode === "simple" ? (
+        simpleView
+      ) : (
       <div className="mx-auto flex max-w-2xl flex-col overflow-hidden rounded-2xl border border-stone-700/70 bg-stone-900/90 shadow-[0_0_0_1px_rgba(201,168,76,0.06),0_20px_45px_-20px_rgba(0,0,0,0.7)]">
         <div className="flex items-center justify-between border-b border-stone-800 bg-stone-950/40 px-5 py-4">
           <div className="flex items-center gap-3">
@@ -1229,6 +1650,8 @@ export default function StepGenerationFlow({
         </div>
       </div>
 
+      )}
+
       {recovery ? (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-950/75 px-4 backdrop-blur-sm">
           <div className="w-full max-w-sm rounded-xl border border-[#c9a84c]/20 bg-stone-900 p-6 shadow-[0_20px_60px_-15px_rgba(0,0,0,0.8)]">
@@ -1320,11 +1743,13 @@ function SourcePreview({
   imageSize,
   faceBox,
   onFaceBoxChange,
+  maxHeightCss,
 }: {
   src: string;
   imageSize: ImageSize | null;
   faceBox: FaceBox | null;
   onFaceBoxChange: Dispatch<SetStateAction<FaceBox | null>>;
+  maxHeightCss?: string;
 }) {
   const [dragState, setDragState] = useState<DragState>(null);
 
@@ -1374,7 +1799,15 @@ function SourcePreview({
     <div className="bg-stone-950 p-3">
       <div
         className="relative mx-auto max-h-[32rem] w-full overflow-hidden"
-        style={imageSize ? { aspectRatio: `${imageSize.width} / ${imageSize.height}` } : undefined}
+        style={
+          imageSize
+            ? {
+                aspectRatio: `${imageSize.width} / ${imageSize.height}`,
+                // 縦長の写真でも枠の位置がずれないよう、高さ上限は「幅」側で効かせる
+                ...(maxHeightCss ? { width: `min(100%, calc(${maxHeightCss} * ${imageSize.width / imageSize.height}))` } : {}),
+              }
+            : undefined
+        }
         onPointerMove={(event) => {
           if (!dragState || event.pointerId !== dragState.pointerId) return;
           updateFromPointer(event, dragState.mode);
@@ -1414,7 +1847,7 @@ function SourcePreview({
             <div className="absolute left-2 top-2 rounded bg-stone-950/80 px-2 py-1 text-[11px] text-[#ddc37e]">Drag</div>
             <button
               aria-label="Resize face box"
-              className="absolute bottom-1 right-1 h-4 w-4 rounded-sm border border-stone-950 bg-[#c9a84c]"
+              className="absolute bottom-1 right-1 h-4 w-4 rounded-sm border border-stone-950 bg-[#c9a84c] [@media(pointer:coarse)]:h-7 [@media(pointer:coarse)]:w-7"
               onPointerDown={(event) => {
                 event.preventDefault();
                 event.stopPropagation();
@@ -1665,6 +2098,7 @@ function CompareSlider({
   afterSrc,
   ratio,
   onRatioChange,
+  imageClassName = "h-72",
 }: {
   beforeLabel: string;
   beforeSrc: string;
@@ -1672,15 +2106,16 @@ function CompareSlider({
   afterSrc: string;
   ratio: number;
   onRatioChange: (value: number) => void;
+  imageClassName?: string;
 }) {
   return (
     <div className="bg-stone-950 p-3">
       <div className="relative overflow-hidden rounded-lg bg-stone-900">
         {/* eslint-disable-next-line @next/next/no-img-element */}
-        <img alt={beforeLabel} className="h-72 w-full object-contain" src={beforeSrc} />
+        <img alt={beforeLabel} className={`${imageClassName} w-full object-contain`} src={beforeSrc} />
         <div className="absolute inset-y-0 left-0 overflow-hidden" style={{ width: `${ratio}%` }}>
           {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img alt={afterLabel} className="h-72 w-full max-w-none object-contain" src={afterSrc} style={{ width: "100%" }} />
+          <img alt={afterLabel} className={`${imageClassName} w-full max-w-none object-contain`} src={afterSrc} style={{ width: "100%" }} />
         </div>
         <div aria-hidden="true" className="absolute inset-y-0 z-10 w-0.5 bg-[#c9a84c] shadow-[0_0_0_1px_rgba(12,10,9,0.45)]" style={{ left: `calc(${ratio}% - 1px)` }} />
         <div className="pointer-events-none absolute left-3 top-3 rounded bg-stone-950/80 px-2 py-1 text-[11px] uppercase tracking-[0.18em] text-stone-300">{beforeLabel}</div>
