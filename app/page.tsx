@@ -3552,6 +3552,10 @@ export default function Home() {
                     料金目安: {editTabCredits(editModel, editModel === "grok" || editModel === "seedream55" ? editResolution : "2k")}クレジット。{editModel === "seedream55" || editModel === "seedream" || editModel === "qwen"
                       ? "顔を保ったまま編集するのが得意です（まれに顔が変わることがあります）。"
                       : "顔をできるだけ保つ指定を入れています（まれに顔が変わることがあります）。"}
+                    {/* 画像編集タブのモデルはすべて fal.ai 経由 */}
+                    <div style={{ marginTop: 4, fontSize: 10, color: "#8a8072" }}>
+                      ※露出の多い編集は fal.ai 側のフィルターで弾かれることがあります。
+                    </div>
                   </div>
                 </div>
                 <div style={panelStyle}>
