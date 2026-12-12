@@ -319,7 +319,18 @@ export default function StepGenerationFlow({
   );
 
   useEffect(() => {
-    feedRef.current?.scrollTo({ top: feedRef.current.scrollHeight, behavior: "smooth" });
+    const feed = feedRef.current;
+    if (!feed) return;
+    // PC は会話欄の中だけスクロール。スマホは二重スクロールをやめたので、ページ全体を最新メッセージまで送る
+    if (feed.scrollHeight > feed.clientHeight + 1) {
+      feed.scrollTo({ top: feed.scrollHeight, behavior: "smooth" });
+    } else if (window.matchMedia?.("(max-width: 680px)").matches && history.length > 1) {
+      const rect = feed.getBoundingClientRect();
+      const bottomGap = 96; // 下タブ分の余白
+      if (rect.bottom > window.innerHeight - bottomGap) {
+        window.scrollBy({ top: rect.bottom - window.innerHeight + bottomGap, behavior: "smooth" });
+      }
+    }
   }, [history, busyLabel, recovery, chat.state]);
 
   const postChat = useCallback(
@@ -1011,7 +1022,7 @@ export default function StepGenerationFlow({
           </button>
         </div>
 
-        <div ref={feedRef} className="flex max-h-[70vh] min-h-[360px] flex-col gap-4 overflow-y-auto px-4 py-5 sm:px-5">
+        <div ref={feedRef} className="flex min-h-[360px] flex-col gap-4 px-4 py-5 sm:px-5 min-[681px]:max-h-[70vh] min-[681px]:overflow-y-auto">
           {history.map((entry) =>
             entry.role === "bot" ? (
               <BotMessage key={entry.id} text={entry.text} image={entry.image} />

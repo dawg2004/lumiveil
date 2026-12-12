@@ -96,7 +96,7 @@ export default function AccountPage() {
   return (
     <main
       style={{
-        minHeight: "100vh",
+        minHeight: "100dvh",
         background: "#071e28",
         color: "#f0ece4",
         fontFamily: "var(--font-lumiveil-sans)",

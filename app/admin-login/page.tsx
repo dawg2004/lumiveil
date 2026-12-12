@@ -58,7 +58,7 @@ export default function AdminLoginPage() {
   }
 
   return (
-    <main style={{ minHeight: "100vh", background: "#071e28", color: "#f0ece4", display: "grid", placeItems: "center", padding: 20, fontFamily: "var(--font-lumiveil-sans)" }}>
+    <main style={{ minHeight: "100dvh", background: "#071e28", color: "#f0ece4", display: "grid", placeItems: "center", padding: 20, fontFamily: "var(--font-lumiveil-sans)" }}>
       <div style={{ width: "min(460px, 100%)", background: "#d0cabd", borderRadius: 12, border: "1px solid #9f9686", padding: 20, color: "#171717", boxShadow: "0 10px 30px rgba(0,0,0,0.18)" }}>
         <div style={{ color: "#6a6258", fontSize: 11, letterSpacing: "0.08em", fontWeight: 700, marginBottom: 8 }}>LUMIVEIL ADMIN</div>
         <h1 style={{ margin: 0, fontSize: 24, fontWeight: 700 }}>管理画面ロック解除</h1>

@@ -63,6 +63,32 @@ const NAV_ITEMS: Array<{ id: TabId; label: string; mobileLabel: string; href?: s
   { id: "mypage", label: "マイページ", mobileLabel: "設定" },
 ];
 
+// スマホ下タブに常に出す候補（権限のあるものだけ。足りなければ残りの機能で埋める）
+const MOBILE_PRIMARY_TAB_IDS: TabId[] = ["step", "edit", "video", "mosaic"];
+
+function MobileTabIcon({ id }: { id: TabId | "more" }) {
+  const common = { width: 24, height: 24, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 1.7, strokeLinecap: "round" as const, strokeLinejoin: "round" as const };
+  switch (id) {
+    case "step":
+      return <svg {...common}><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z" /><path d="M19 16.5l.6 1.7 1.7.6-1.7.6-.6 1.7-.6-1.7-1.7-.6 1.7-.6z" /></svg>;
+    case "edit":
+      return <svg {...common}><path d="M4 20h4L19 9l-4-4L4 16z" /><path d="M13.5 6.5l4 4" /></svg>;
+    case "video":
+      return <svg {...common}><rect x="3" y="6" width="13" height="12" rx="2.5" /><path d="M16 10l5-3v10l-5-3z" /></svg>;
+    case "mosaic":
+      return <svg {...common}><rect x="4" y="4" width="7" height="7" rx="1.5" /><rect x="13" y="4" width="7" height="7" rx="1.5" /><rect x="4" y="13" width="7" height="7" rx="1.5" /><rect x="13" y="13" width="7" height="7" rx="1.5" /></svg>;
+    case "history":
+      return <svg {...common}><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></svg>;
+    case "avatar":
+    case "mypage":
+      return <svg {...common}><circle cx="12" cy="8" r="4" /><path d="M4 21c1-4 4-6 8-6s7 2 8 6" /></svg>;
+    case "more":
+      return <svg {...common}><circle cx="5" cy="12" r="1.3" /><circle cx="12" cy="12" r="1.3" /><circle cx="19" cy="12" r="1.3" /></svg>;
+    default:
+      return <svg {...common}><rect x="3" y="5" width="18" height="14" rx="2.5" /><circle cx="9" cy="10" r="1.8" /><path d="M21 16l-5-5-8 8" /></svg>;
+  }
+}
+
 const TAB_STORAGE_KEY = "lumiveil:last-tab";
 const VALID_TAB_IDS = new Set<TabId>([
   "generate", "avatar", "mosaic", "step", "edit", "faceswap", "video", "analyze", "history", "plan", "mypage",
@@ -115,6 +141,30 @@ function buildIncrementedFileName(sourceName: string | null | undefined, fallbac
   return `${base}_${next}${ext}`;
 }
 
+function isTouchDevice() {
+  if (typeof window === "undefined") return false;
+  return window.matchMedia?.("(pointer: coarse)").matches ?? false;
+}
+
+async function tryShareFile(blob: Blob, fileName: string): Promise<boolean> {
+  if (!isTouchDevice()) return false;
+  const nav = navigator as Navigator & {
+    canShare?: (data: { files?: File[] }) => boolean;
+    share?: (data: { files?: File[]; title?: string }) => Promise<void>;
+  };
+  if (typeof nav.share !== "function" || typeof nav.canShare !== "function") return false;
+  const file = new File([blob], fileName, { type: blob.type || "application/octet-stream" });
+  if (!nav.canShare({ files: [file] })) return false;
+  try {
+    await nav.share({ files: [file], title: fileName });
+    return true;
+  } catch (error) {
+    // ユーザーが共有シートを閉じた場合は何もしない（ダウンロードもしない）
+    if (error instanceof DOMException && error.name === "AbortError") return true;
+    return false;
+  }
+}
+
 async function saveFileAs(url: string, sourceName: string | null | undefined, fallbackName: string) {
   const response = await fetch(url);
   if (!response.ok) {
@@ -124,6 +174,11 @@ async function saveFileAs(url: string, sourceName: string | null | undefined, fa
   const blob = await response.blob();
   const suggestedName = buildIncrementedFileName(sourceName, fallbackName);
   const ext = suggestedName.includes(".") ? `.${suggestedName.split(".").pop()}` : "";
+
+  // スマホ（タッチ端末）では共有シート（写真に保存・LINE など）を優先し、使えなければ従来のダウンロードにフォールバック
+  if (await tryShareFile(blob, suggestedName)) {
+    return;
+  }
   const win = window as Window & {
     showSaveFilePicker?: (options?: {
       id?: string;
@@ -1555,8 +1610,71 @@ export default function Home() {
     return (allowedTabs ?? []).includes(item.id);
   });
 
+  // スマホ用：下タブ（最大4つ＋その他）
+  const mobilePrimaryTabs = (() => {
+    const visibleTools = visibleNavItems.filter(item => !item.href && item.id !== "mypage" && item.id !== "history");
+    const picked = MOBILE_PRIMARY_TAB_IDS
+      .map(id => visibleTools.find(item => item.id === id))
+      .filter((item): item is (typeof NAV_ITEMS)[number] => Boolean(item));
+    for (const item of visibleTools) {
+      if (picked.length >= 4) break;
+      if (!picked.includes(item)) picked.push(item);
+    }
+    if (picked.length < 4) {
+      const historyItem = visibleNavItems.find(item => item.id === "history");
+      if (historyItem) picked.push(historyItem);
+    }
+    return picked.slice(0, 4);
+  })();
+  const mobileMoreItems = visibleNavItems.filter(item => !mobilePrimaryTabs.includes(item));
+  const isMoreTabActive = !mobilePrimaryTabs.some(item => item.id === tab);
+  const currentTabLabel = tab === "plan" ? "プラン・チャージ" : NAV_ITEMS.find(item => item.id === tab)?.label ?? "";
+
+  // スマホ用：画面下に固定する実行ボタン（既存ボタンと同じ処理・同じ条件）
+  const mobileCta: { label: string; credits: number | null; disabled: boolean; onClick: () => void } | null = (() => {
+    switch (tab) {
+      case "edit":
+        return {
+          label: editLoading ? "編集中..." : "画像編集する",
+          credits: editTabCredits(editModel, editModel === "grok" ? editResolution : "2k"),
+          disabled: !editFile || !editPrompt.trim() || editLoading,
+          onClick: () => void submitEdit(),
+        };
+      case "video":
+        return {
+          label: videoLoading ? "生成中..." : "動画を生成する",
+          credits: videoTabCredits(videoModel, videoDuration, videoResolution),
+          disabled: !videoFile || videoLoading,
+          onClick: () => void submitVideo(),
+        };
+      case "faceswap":
+        return {
+          label: faceswapLoading ? "処理中..." : "顔ハメする",
+          credits: faceswapCredits(),
+          disabled: !faceFile || !targetFile || faceswapLoading,
+          onClick: () => void submitFaceswap(),
+        };
+      case "analyze":
+        return {
+          label: analyzeGenLoading ? "編集中..." : "② 画像を編集",
+          credits: textToImageCredits(),
+          disabled: !(analyzePromptJa.trim() || analyzePrompt.trim()) || !analyzeFile || analyzeGenLoading,
+          onClick: () => void submitTextToImage(),
+        };
+      case "avatar":
+        return {
+          label: avatarLoading ? "登録中..." : avatars.length >= MAX_AVATARS ? "上限に達しました" : "キャストを登録する",
+          credits: null,
+          disabled: !avatarName.trim() || avatarFiles.length === 0 || avatarLoading || avatars.length >= MAX_AVATARS,
+          onClick: () => void submitAvatar(),
+        };
+      default:
+        return null;
+    }
+  })();
+
   return (
-    <div style={{ minHeight: "100vh", background: "#071e28", color: "#f0ece4", fontFamily: "var(--font-lumiveil-sans)" }}>
+    <div className={`lumiveil-app${mobileCta ? " has-mobile-cta" : ""}`} style={{ minHeight: "100dvh", background: "#071e28", color: "#f0ece4", fontFamily: "var(--font-lumiveil-sans)" }}>
       <style>{`
         * { box-sizing: border-box; margin: 0; padding: 0; }
         .sidebar { display: flex; }
@@ -1565,11 +1683,35 @@ export default function Home() {
         @media (max-width: 820px) {
           .layout-grid { grid-template-columns: 1fr !important; }
         }
+        .mobile-only { display: none !important; }
         @media (max-width: 680px) {
           .sidebar { display: none !important; }
-          .mobile-menu-button { display: inline-flex !important; }
+          .mobile-menu-button { display: none !important; }
           .mobile-email { display: none !important; }
-          .main-content { padding-bottom: 18px !important; }
+          .desktop-only { display: none !important; }
+          .mobile-only { display: flex !important; }
+          .app-header { padding-top: env(safe-area-inset-top) !important; height: calc(52px + env(safe-area-inset-top)) !important; }
+          .main-content { padding: 14px 12px calc(84px + env(safe-area-inset-bottom)) !important; }
+          .has-mobile-cta .main-content { padding-bottom: calc(160px + env(safe-area-inset-bottom)) !important; }
+          /* iOS のフォーカス時ズームを防ぐ */
+          .lumiveil-app input, .lumiveil-app textarea, .lumiveil-app select { font-size: 16px !important; }
+          /* タップしやすい高さ（Apple 推奨 44px） */
+          .lumiveil-app .main-content button, .lumiveil-app .main-content label[style*="cursor: pointer"], .lumiveil-app .main-content label[style*="cursor:pointer"] { min-height: 44px; }
+          /* 小さすぎる文字を 13px 以上に */
+          .lumiveil-app .main-content [style*="font-size: 9px"],
+          .lumiveil-app .main-content [style*="font-size: 10px"],
+          .lumiveil-app .main-content [style*="font-size: 11px"],
+          .lumiveil-app .main-content [style*="font-size: 12px"],
+          .lumiveil-app .main-content [style*="font-size:9px"],
+          .lumiveil-app .main-content [style*="font-size:10px"],
+          .lumiveil-app .main-content [style*="font-size:11px"],
+          .lumiveil-app .main-content [style*="font-size:12px"],
+          .lumiveil-app .main-content .text-xs { font-size: 13px !important; }
+        }
+        .mobile-tabbar button { -webkit-tap-highlight-color: transparent; }
+        @keyframes lumiveil-sheet-up {
+          from { transform: translateY(100%); }
+          to { transform: translateY(0); }
         }
         @keyframes lumiveil-orbit {
           from { transform: rotate(0deg); }
@@ -1600,7 +1742,7 @@ export default function Home() {
         }
       `}</style>
 
-      <div style={{ background: "#071e28", borderBottom: "1px solid #163645", padding: "0 16px", height: 48, display: "flex", alignItems: "center", justifyContent: "space-between", position: "sticky", top: 0, zIndex: 50 }}>
+      <div className="app-header" style={{ background: "#071e28", borderBottom: "1px solid #163645", padding: "0 16px", height: 48, display: "flex", alignItems: "center", justifyContent: "space-between", position: "sticky", top: 0, zIndex: 50 }}>
         <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
           <button
             className="mobile-menu-button"
@@ -1626,13 +1768,15 @@ export default function Home() {
             <span style={{ width: 15, height: 1, background: "currentColor", display: "block" }} />
           </button>
           <div style={{ width: 24, height: 24, background: "#c9a84c", borderRadius: 6, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 12, fontWeight: 500, color: "#071e28" }}>L</div>
-          <span style={{ fontSize: 14, fontWeight: 500, letterSpacing: "0.08em" }}>LUMIVEIL</span>
+          <span className="desktop-only" style={{ fontSize: 14, fontWeight: 500, letterSpacing: "0.08em" }}>LUMIVEIL</span>
+          <span className="mobile-only" style={{ fontSize: 17, fontWeight: 600, letterSpacing: "0.02em", color: "#f0ece4" }}>{currentTabLabel || "LUMIVEIL"}</span>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <div style={{ background: "rgba(201,168,76,0.1)", border: "1px solid rgba(201,168,76,0.25)", borderRadius: 999, padding: "3px 10px", fontSize: 11, color: "#c9a84c" }}>
-            ◆ {credits == null ? "--" : credits.toLocaleString("ja-JP")} クレジット
+          <div className="credit-chip" style={{ background: "rgba(201,168,76,0.1)", border: "1px solid rgba(201,168,76,0.25)", borderRadius: 999, padding: "3px 10px", fontSize: 11, color: "#c9a84c", whiteSpace: "nowrap" }}>
+            ◆ {credits == null ? "--" : credits.toLocaleString("ja-JP")}<span className="desktop-only"> クレジット</span>
           </div>
           <button
+            className="desktop-only"
             onClick={() => { window.location.href = "/account"; }}
             style={{
               padding: "5px 10px",
@@ -1665,6 +1809,7 @@ export default function Home() {
             </div>
           ) : null}
           <button
+            className="desktop-only"
             onClick={() => void handleLogout()}
             style={{
               padding: "5px 10px",
@@ -1685,61 +1830,83 @@ export default function Home() {
 
       {mobileMenuOpen ? (
         <div
+          className="mobile-more-sheet"
           onClick={() => setMobileMenuOpen(false)}
-          style={{
-            position: "fixed",
-            inset: 0,
-            background: "rgba(0,0,0,0.46)",
-            zIndex: 80,
-          }}
+          style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.5)", zIndex: 90, display: "flex", alignItems: "flex-end" }}
         >
           <nav
-            aria-label="スマホメニュー"
+            aria-label="その他のメニュー"
             onClick={event => event.stopPropagation()}
             style={{
-              width: "min(82vw, 300px)",
-              height: "100%",
-              background: "#071e28",
-              borderRight: "1px solid #163645",
-              padding: "64px 0 18px",
-              boxShadow: "18px 0 42px rgba(0,0,0,0.32)",
+              width: "100%",
+              maxHeight: "80dvh",
+              overflowY: "auto",
+              background: "#0c2a37",
+              borderTop: "1px solid #1d4456",
+              borderTopLeftRadius: 22,
+              borderTopRightRadius: 22,
+              padding: "10px 14px calc(18px + env(safe-area-inset-bottom))",
+              boxShadow: "0 -18px 42px rgba(0,0,0,0.35)",
+              animation: "lumiveil-sheet-up 0.22s ease-out",
             }}
           >
-            {visibleNavItems.map(item => (
+            <div style={{ width: 40, height: 5, borderRadius: 3, background: "#2c5568", margin: "0 auto 14px" }} />
+            {userEmail ? (
+              <div style={{ fontSize: 13, color: "#9ba8ae", padding: "0 6px 10px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{userEmail}</div>
+            ) : null}
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+              {mobileMoreItems.map(item => (
+                <button
+                  key={item.id}
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    if (item.href) {
+                      window.location.href = item.href;
+                      return;
+                    }
+                    setTab(item.id);
+                  }}
+                  style={{
+                    minHeight: 56,
+                    borderRadius: 14,
+                    border: tab === item.id ? "1px solid #c9a84c" : "1px solid #1d4456",
+                    background: tab === item.id ? "rgba(201,168,76,0.14)" : "rgba(255,255,255,0.04)",
+                    color: tab === item.id ? "#c9a84c" : "#e6e1d8",
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 10,
+                    padding: "0 14px",
+                    fontSize: 15,
+                    fontWeight: 500,
+                    textAlign: "left",
+                    fontFamily: "inherit",
+                    cursor: "pointer",
+                  }}
+                >
+                  <MobileTabIcon id={item.id} />
+                  {item.label}
+                </button>
+              ))}
+            </div>
+            <div style={{ display: "grid", gap: 10, marginTop: 14 }}>
               <button
-                key={item.id}
-                onClick={() => {
-                  setMobileMenuOpen(false);
-                  if (item.href) {
-                    window.location.href = item.href;
-                    return;
-                  }
-                  setTab(item.id);
-                }}
-                style={{
-                  width: "100%",
-                  padding: "13px 18px",
-                  border: "none",
-                  background: tab === item.id ? "rgba(201,168,76,0.1)" : "transparent",
-                  borderLeft: tab === item.id ? "3px solid #c9a84c" : "3px solid transparent",
-                  color: tab === item.id ? "#c9a84c" : "#d8dde0",
-                  cursor: "pointer",
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 12,
-                  fontSize: 14,
-                  textAlign: "left",
-                  fontFamily: "inherit",
-                }}
+                onClick={() => { setMobileMenuOpen(false); window.location.href = "/account"; }}
+                style={{ minHeight: 50, borderRadius: 14, border: "1px solid rgba(201,168,76,0.35)", background: "rgba(201,168,76,0.08)", color: "#c9a84c", fontSize: 15, fontWeight: 500, fontFamily: "inherit", cursor: "pointer" }}
               >
-                {item.label}
+                アカウント・プラン
               </button>
-            ))}
+              <button
+                onClick={() => { setMobileMenuOpen(false); void handleLogout(); }}
+                style={{ minHeight: 50, borderRadius: 14, border: "1px solid rgba(255,255,255,0.16)", background: "transparent", color: "#b8c0c4", fontSize: 15, fontWeight: 500, fontFamily: "inherit", cursor: "pointer" }}
+              >
+                ログアウト
+              </button>
+            </div>
           </nav>
         </div>
       ) : null}
 
-      <div style={{ display: "flex", minHeight: "calc(100vh - 48px)" }}>
+      <div style={{ display: "flex", minHeight: "calc(100dvh - 48px)" }}>
         <div className="sidebar" style={{ width: 168, background: "#071e28", borderRight: "1px solid #163645", flexDirection: "column", padding: "12px 0", flexShrink: 0 }}>
           {visibleNavItems.map(item => (
             <button
@@ -3994,6 +4161,102 @@ export default function Home() {
           </div>
         </div>
       ) : null}
+      {mobileCta ? (
+        <div
+          className="mobile-only mobile-cta"
+          style={{
+            position: "fixed",
+            left: 0,
+            right: 0,
+            bottom: "calc(60px + env(safe-area-inset-bottom))",
+            padding: "14px 14px 10px",
+            background: "linear-gradient(0deg, #071e28 65%, rgba(7,30,40,0))",
+            zIndex: 60,
+          }}
+        >
+          <button
+            onClick={mobileCta.onClick}
+            disabled={mobileCta.disabled}
+            style={{
+              width: "100%",
+              minHeight: 54,
+              borderRadius: 16,
+              border: "none",
+              background: mobileCta.disabled ? "#3a4a4f" : "linear-gradient(180deg, #d6b65a, #c9a84c)",
+              color: mobileCta.disabled ? "#9ba8ae" : "#071e28",
+              fontSize: 17,
+              fontWeight: 700,
+              fontFamily: "inherit",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: 10,
+              cursor: mobileCta.disabled ? "not-allowed" : "pointer",
+              boxShadow: mobileCta.disabled ? "none" : "0 10px 26px -10px rgba(201,168,76,0.7)",
+            }}
+          >
+            {mobileCta.label}
+            {mobileCta.credits != null ? (
+              <span style={{ fontSize: 13, fontWeight: 600, padding: "3px 10px", borderRadius: 999, background: mobileCta.disabled ? "rgba(255,255,255,0.08)" : "rgba(7,30,40,0.16)" }}>
+                {mobileCta.credits}クレジット
+              </span>
+            ) : null}
+          </button>
+        </div>
+      ) : null}
+
+      <nav
+        className="mobile-only mobile-tabbar"
+        aria-label="メインメニュー"
+        style={{
+          position: "fixed",
+          left: 0,
+          right: 0,
+          bottom: 0,
+          height: "calc(60px + env(safe-area-inset-bottom))",
+          paddingBottom: "env(safe-area-inset-bottom)",
+          background: "rgba(7,30,40,0.96)",
+          backdropFilter: "blur(14px)",
+          WebkitBackdropFilter: "blur(14px)",
+          borderTop: "1px solid #163645",
+          zIndex: 70,
+        }}
+      >
+        {[...mobilePrimaryTabs.map(item => ({ id: item.id as TabId | "more", label: item.mobileLabel, active: tab === item.id })), { id: "more" as const, label: "その他", active: isMoreTabActive || mobileMenuOpen }].map(entry => (
+          <button
+            key={entry.id}
+            onClick={() => {
+              if (entry.id === "more") {
+                setMobileMenuOpen(current => !current);
+                return;
+              }
+              setMobileMenuOpen(false);
+              setTab(entry.id);
+              window.scrollTo({ top: 0 });
+            }}
+            aria-current={entry.active && entry.id !== "more" ? "page" : undefined}
+            style={{
+              flex: 1,
+              minHeight: 60,
+              border: "none",
+              background: "transparent",
+              color: entry.active ? "#c9a84c" : "#9ba8ae",
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: 3,
+              fontSize: 11,
+              fontWeight: entry.active ? 600 : 500,
+              fontFamily: "inherit",
+              cursor: "pointer",
+            }}
+          >
+            <MobileTabIcon id={entry.id} />
+            {entry.label}
+          </button>
+        ))}
+      </nav>
     </div>
   );
 }
