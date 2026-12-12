@@ -75,7 +75,7 @@ const LABELS: Record<string, string> = {
   [MODEL_IDS.sirayWanSeedream5I2I]: "Spicy Seedream 5.0 Pro (Siray)",
   [MODEL_IDS.siraySeedream55I2I]: "Spicy Seedream 5.5 (Siray)",
   [MODEL_IDS.openaiGptImage15]: "GPT Image 1.5 (OpenAI)",
-  [MODEL_IDS.atlasWan26ImageEdit]: "Wan 2.6 編集 (Atlas Cloud)",
+  [MODEL_IDS.atlasWan26ImageEdit]: "旧・Wan 2.6 編集 (Atlas Cloud)",
   [MODEL_IDS.falFaceSwap]: "face-swap (fal)",
   [MODEL_IDS.falInstantId]: "instant-id (fal)",
   [MODEL_IDS.falFluxDev]: "FLUX dev (fal)",
@@ -85,9 +85,9 @@ const LABELS: Record<string, string> = {
   [MODEL_IDS.grokImagineVideoV15]: "Grok v1.5 動画 (fal)",
   [MODEL_IDS.seedance20FastI2V]: "Seedance 2.0 fast 動画 (fal)",
   [MODEL_IDS.sirayWan30Ref2V]: "Wan-3.0 ref2v 動画 (Siray)",
-  [MODEL_IDS.atlasWan22TurboSpicyI2V]: "Wan-2.2 Turbo 動画 (Atlas Cloud)",
-  [MODEL_IDS.atlasWan26SpicyI2V]: "Wan-2.6 動画 (Atlas Cloud)",
-  [MODEL_IDS.atlasWan26FlashI2V]: "Wan-2.6 Flash 動画 (Atlas Cloud)",
+  [MODEL_IDS.atlasWan22TurboSpicyI2V]: "旧・Wan-2.2 Turbo 動画 (Atlas Cloud)",
+  [MODEL_IDS.atlasWan26SpicyI2V]: "旧・Wan-2.6 動画 (Atlas Cloud)",
+  [MODEL_IDS.atlasWan26FlashI2V]: "旧・Wan-2.6 Flash 動画 (Atlas Cloud)",
 };
 
 export function modelLabel(modelId: string | null | undefined): string {
@@ -166,7 +166,7 @@ export function computeGenerationCost(info: GenerationCostInfo): CostResult {
       if (resolution === "1.5k") return { usd: 0.04, estimated: false, label };
       return { usd: 0.036, estimated: false, label };
     }
-    // Atlas Cloud: $0.021 per image
+    // 【旧】Atlas Cloud（2026-12 に削除）: $0.021 per image。過去の履歴のコスト表示のために残す
     case MODEL_IDS.atlasWan26ImageEdit:
       return { usd: 0.021, estimated: false, label };
     // サーバー内の sharp 処理なので外部 API 料金なし
