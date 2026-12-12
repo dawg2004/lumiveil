@@ -99,6 +99,7 @@ const EDIT_TAB_COST_MODEL: Record<string, string> = {
   grok: MODEL_IDS.grokImagineEditV20,
   qwen: MODEL_IDS.qwenImage2Edit,
   seedream: MODEL_IDS.seedreamV5ProEdit,
+  seedream55: MODEL_IDS.seedreamV55Edit,
   flux: MODEL_IDS.fluxKontextMulti,
 };
 
