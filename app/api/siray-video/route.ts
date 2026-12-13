@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { randomInt } from "crypto";
 import { createClient, type SupabaseClient, type User } from "@supabase/supabase-js";
 import { createServerSupabaseClient } from "@/lib/supabase-server";
 import { uploadBufferToStorage, uploadToStorage } from "@/lib/upload-to-storage";
@@ -105,7 +106,8 @@ async function saveHistory(
   prompt: string,
   url: string,
   costInfo: GenerationCostInfo | undefined,
-  creditsUsed: number
+  creditsUsed: number,
+  seed?: number
 ) {
   const { data: shop } = await adminClient.from("shops").select("id").eq("user_id", userId).maybeSingle();
   const shopId = shop?.id ?? userId;
@@ -121,6 +123,8 @@ async function saveHistory(
   const settings = costInfo
     ? buildCostSettings("video", costInfo)
     : { media_type: "video" };
+  // 使ったシードは settings（jsonb）に保存する（DB マイグレーション不要）
+  if (typeof seed === "number") (settings as Record<string, unknown>).seed = seed;
   await insertGenerationHistory(adminClient, {
     shop_id: shopId,
     prompt: HISTORY_PREFIX + JSON.stringify({ kind: "video", prompt: label + "動画: " + prompt, url }),
@@ -168,6 +172,9 @@ async function verifyRefFiles(imageUrls: string[], videoUrls: string[]): Promise
   return results.find((r) => r) ?? null;
 }
 
+/** Siray の seed の上限（0〜2147483647。-1 はランダムの意味だが、アプリでは使わない） */
+const SEED_MAX = 2147483647;
+
 export async function POST(req: NextRequest) {
   try {
     // API キーは環境変数から取得する（コードに直書きしない）
@@ -207,6 +214,19 @@ export async function POST(req: NextRequest) {
     // クライアントの値が無いときはオフ（既定オフ）。
     const expansionRaw = formData.get("promptExpansion");
     const promptExpansion = expansionRaw === "true" || expansionRaw === "1";
+    // シード: 「シード固定」オンで値が送られたらそれを使う。オフ（未指定）ならサーバーでランダムに決める。
+    // どちらの場合も Siray には明示したシードを送り（-1 は送らない）、履歴に残して再利用できるようにする。
+    const seedRaw = formData.get("seed");
+    let seed: number;
+    if (seedRaw !== null && String(seedRaw).trim() !== "") {
+      const n = Number(String(seedRaw).trim());
+      if (!Number.isInteger(n) || n < 0 || n > SEED_MAX) {
+        return NextResponse.json({ error: "シードは 0〜" + SEED_MAX + " の整数で指定してください" }, { status: 400 });
+      }
+      seed = n;
+    } else {
+      seed = randomInt(0, SEED_MAX + 1);
+    }
 
     if (!prompt) return NextResponse.json({ error: "prompt が必要です" }, { status: 400 });
     if (!variant.resolutions.includes(resolution)) {
@@ -290,7 +310,7 @@ export async function POST(req: NextRequest) {
         aspect_ratio: "adaptive",
         audio_enable: audioEnable,
         prompt_expansion_enable: promptExpansion,
-        seed: -1,
+        seed,
       });
       const resultUrl = submitted.taskId
         ? await waitForSirayTask(SIRAY_KEY, "video", submitted.taskId, {
@@ -308,10 +328,10 @@ export async function POST(req: NextRequest) {
       }
 
       const adminClient = createAdminSupabaseClient();
-      await saveHistory(adminClient, user.id, variant.label, prompt, url, costInfo, creditsNeeded);
+      await saveHistory(adminClient, user.id, variant.label, prompt, url, costInfo, creditsNeeded, seed);
       const credits = await decrementCredits(adminClient, shop.id, currentCredits, creditsNeeded);
 
-      return NextResponse.json({ url, credits });
+      return NextResponse.json({ url, credits, seed });
     } finally {
       // 参照ファイルは生成が終わったら（成功・失敗とも）ストレージから消す（失敗しても無視）
       if (refPaths.length > 0) {
