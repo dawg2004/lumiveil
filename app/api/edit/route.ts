@@ -55,6 +55,8 @@ function isSiraySeedreamChoice(value: string): value is SiraySeedreamChoice {
   return Object.prototype.hasOwnProperty.call(SIRAY_SEEDREAM_MODELS, value);
 }
 const SIRAY_POLL_TIMEOUT_MS = 180_000;
+// 画像編集タブで 1 回の実行で出せる最大枚数
+const MAX_OUTPUT_COUNT = 4;
 // Siray の Seedream は size が固定リスト（aspect_ratio: auto が無い）なので、入力画像の縦横比に一番近いサイズを選ぶ。
 // 1k 階層は $0.045、2k 階層は $0.09（公式料金表より）。
 const SIRAY_SEEDREAM_SIZES: Record<"1k" | "2k", Array<{ size: string; width: number; height: number }>> = {
@@ -280,21 +282,29 @@ async function pickSirayImageSize(file: File, resolution: "1k" | "2k"): Promise<
   return candidates[0].size;
 }
 
-async function callSiraySeedreamEdit(
-  apiKey: string,
+// 入力画像のアップロードと出力サイズの決定（複数枚出力でも 1 回だけ行い、全タスクで共有する）
+async function prepareSirayEdit(
   files: File[],
-  prompt: string,
   resolution: string,
-  model: string,
-  aspectRatio: EditAspectRatio = "auto"
-): Promise<{ url: string; revisedPrompt: string }> {
+  aspectRatio: EditAspectRatio
+): Promise<{ imageUrls: string[]; size: string }> {
   const tier: "1k" | "2k" = resolution === "2k" ? "2k" : "1k";
   const imageUrls = await uploadFilesForSiray(files);
   // 比率を指定した場合は、その比率 × 解像度の固定サイズ。未指定（auto）は従来どおり元画像に一番近いサイズ。
   const size = aspectRatio === "auto"
     ? await pickSirayImageSize(files[0], tier)
     : SIRAY_SEEDREAM_SIZES[tier][SIRAY_RATIO_INDEX[aspectRatio]].size;
+  return { imageUrls, size };
+}
 
+// Siray は 1 リクエスト 1 枚。1 枚ぶんのタスク投入 → 完了待ち → 結果の保存までを行う。
+async function runSirayEditOnce(
+  apiKey: string,
+  imageUrls: string[],
+  size: string,
+  prompt: string,
+  model: string
+): Promise<{ url: string; revisedPrompt: string }> {
   const submitted = await submitSirayTask(apiKey, "image", {
     model,
     prompt,
@@ -327,6 +337,18 @@ async function callSiraySeedreamEdit(
   }
 
   return { url, revisedPrompt: "" };
+}
+
+type EditOutput = { url: string; revisedPrompt: string };
+
+/** 同じ生成を count 回、並列に実行する。少しずつずらして投入し、成功・失敗を個別に返す。 */
+async function runParallel(count: number, run: () => Promise<EditOutput>): Promise<PromiseSettledResult<EditOutput>[]> {
+  return Promise.allSettled(
+    Array.from({ length: count }, async (_, index) => {
+      if (index > 0) await new Promise((resolve) => setTimeout(resolve, 250 * index));
+      return run();
+    })
+  );
 }
 
 function encodeHistoryPrompt(input: { kind: "image" | "video"; prompt: string; url: string }) {
@@ -481,11 +503,22 @@ export async function POST(req: NextRequest) {
     }
     const fixedAspectRatio = aspectRatio === "auto" ? null : aspectRatio;
 
-    let url: string;
-    let revisedPrompt = "";
+    // 画像編集タブの「出力枚数」（1〜4）。未指定・空は 1 枚（従来の挙動）。範囲外・整数以外は拒否する。
+    const outputCountRaw = String(formData.get("output_count") ?? "").trim();
+    let outputCount = 1;
+    if (outputCountRaw) {
+      const parsedCount = Number(outputCountRaw);
+      if (!Number.isInteger(parsedCount) || parsedCount < 1 || parsedCount > MAX_OUTPUT_COUNT) {
+        return NextResponse.json({ error: "invalid output_count" }, { status: 400 });
+      }
+      outputCount = parsedCount;
+    }
+
+    let outputs: PromiseSettledResult<EditOutput>[];
     let costInfo: GenerationCostInfo;
-    // 実費に連動したクレジット数（= max(1, ceil(実費USD / 0.05))）。生成の前に決めて残高を確認する。
-    let creditsNeeded = 1;
+    // 1 枚あたりの、実費に連動したクレジット数（= max(1, ceil(実費USD / 0.05))）。生成の前に決めて残高を確認する。
+    // 複数枚のときは「1 枚あたり × 枚数」を事前に確認し、実際に消費するのは成功した枚数ぶんだけ。
+    let creditsPerImage = 1;
 
     const fullPrompt = `${FACE_PRESERVATION_PROMPT}\n${WATERMARK_REMOVAL_PROMPT}\n\n${prompt}`;
 
@@ -512,14 +545,15 @@ export async function POST(req: NextRequest) {
         resolution: resolution === "2k" ? "2k" : "1k",
         input_images: files.length,
       };
-      creditsNeeded = creditsForGeneration(costInfo);
-      if (currentCredits < creditsNeeded) {
-        return NextResponse.json({ error: insufficientCreditsMessage(creditsNeeded, currentCredits) }, { status: 402 });
+      creditsPerImage = creditsForGeneration(costInfo);
+      if (currentCredits < creditsPerImage * outputCount) {
+        return NextResponse.json({ error: insufficientCreditsMessage(creditsPerImage * outputCount, currentCredits) }, { status: 402 });
       }
 
-      const result = await callSiraySeedreamEdit(SIRAY_KEY, files, fullPrompt, resolution, seedreamModel, aspectRatio);
-      url = result.url;
-      revisedPrompt = result.revisedPrompt;
+      const prepared = await prepareSirayEdit(files, resolution, aspectRatio);
+      outputs = await runParallel(outputCount, () =>
+        runSirayEditOnce(SIRAY_KEY, prepared.imageUrls, prepared.size, fullPrompt, seedreamModel)
+      );
     } else {
       if (!FAL_KEY) {
         return NextResponse.json({ error: "FAL_API_KEY is not configured" }, { status: 500 });
@@ -554,9 +588,9 @@ export async function POST(req: NextRequest) {
           input_images: inputCount,
         };
       }
-      creditsNeeded = creditsForGeneration(costInfo);
-      if (currentCredits < creditsNeeded) {
-        return NextResponse.json({ error: insufficientCreditsMessage(creditsNeeded, currentCredits) }, { status: 402 });
+      creditsPerImage = creditsForGeneration(costInfo);
+      if (currentCredits < creditsPerImage * outputCount) {
+        return NextResponse.json({ error: insufficientCreditsMessage(creditsPerImage * outputCount, currentCredits) }, { status: 402 });
       }
 
       const imageUrl = await uploadToFal(file);
@@ -567,28 +601,29 @@ export async function POST(req: NextRequest) {
 
       const fluxPrompt = `Change the clothing according to this instruction: ${prompt}. Keep the person's face, identity, pose, and background as close as possible. Remove any watermarks.`;
 
-      const result = provider === "qwen"
-        ? await callFalEditModel(QWEN_EDIT_MODEL, "Qwen Image", imageUrls, fullPrompt, {
+      // fal のモデルは num_images ではなく、同じ 1 枚生成を並列に複数回呼ぶ（どのモデルでも同じ経路・同じ料金体系で扱えるため）
+      const generateOne = (): Promise<EditOutput> => provider === "qwen"
+        ? callFalEditModel(QWEN_EDIT_MODEL, "Qwen Image", imageUrls, fullPrompt, {
             num_images: 1,
             output_format: "jpeg",
             enable_safety_checker: false,
             ...(fixedAspectRatio ? { image_size: qwenSizeForRatio(fixedAspectRatio, resolution === "2k" ? "2k" : "1k") } : {}),
           })
         : provider === "seedream"
-        ? await callFalEditModel(SEEDREAM_EDIT_MODEL, "Seedream", imageUrls, fullPrompt, {
+        ? callFalEditModel(SEEDREAM_EDIT_MODEL, "Seedream", imageUrls, fullPrompt, {
             num_images: 1,
             enable_safety_checker: false,
             ...(fixedAspectRatio ? { image_size: seedreamProSizeForRatio(fixedAspectRatio) } : {}),
           })
         : isFlux2Provider(provider)
-        ? await callFalEditModel(FLUX2_EDIT_MODELS[provider].id, FLUX2_EDIT_MODELS[provider].label, imageUrls, fullPrompt, {
+        ? callFalEditModel(FLUX2_EDIT_MODELS[provider].id, FLUX2_EDIT_MODELS[provider].label, imageUrls, fullPrompt, {
             num_images: 1,
             output_format: "jpeg",
             enable_safety_checker: false,
             ...(flux2ImageSize ? { image_size: flux2ImageSize } : {}),
           })
         : provider === "flux" && mode === "headswap"
-        ? await callFalEditModel(FLUX_KONTEXT_EDIT_MODEL, "FLUX Kontext", imageUrls, prompt, {
+        ? callFalEditModel(FLUX_KONTEXT_EDIT_MODEL, "FLUX Kontext", imageUrls, prompt, {
             num_images: 1,
             output_format: "jpeg",
             safety_tolerance: "5",
@@ -596,7 +631,7 @@ export async function POST(req: NextRequest) {
             enhance_prompt: false,
           })
         : provider === "flux"
-        ? await callFalEditModel(FLUX_KONTEXT_EDIT_MODEL, "FLUX Kontext", imageUrls, fluxPrompt, {
+        ? callFalEditModel(FLUX_KONTEXT_EDIT_MODEL, "FLUX Kontext", imageUrls, fluxPrompt, {
             num_images: 1,
             output_format: "jpeg",
             safety_tolerance: "5",
@@ -604,7 +639,7 @@ export async function POST(req: NextRequest) {
             enhance_prompt: true,
             ...(fixedAspectRatio ? { aspect_ratio: fixedAspectRatio } : {}),
           })
-        : await callFalEditModel(GROK_EDIT_MODEL, "Grok", imageUrls, fullPrompt, {
+        : callFalEditModel(GROK_EDIT_MODEL, "Grok", imageUrls, fullPrompt, {
             num_images: 1,
             aspect_ratio: aspectRatio,
             resolution: toGrokImagineV20Resolution(resolution),
@@ -613,18 +648,43 @@ export async function POST(req: NextRequest) {
             enable_safety_checker: false,
           });
 
-      url = result.url;
-      revisedPrompt = result.revisedPrompt;
+      outputs = await runParallel(outputCount, generateOne);
+    }
+
+    const succeeded: EditOutput[] = [];
+    const failures: unknown[] = [];
+    for (const outcome of outputs) {
+      if (outcome.status === "fulfilled") succeeded.push(outcome.value);
+      else failures.push(outcome.reason);
+    }
+
+    // 1 枚も成功しなかった場合は、クレジットを消費せずエラーを返す
+    if (succeeded.length === 0) {
+      throw failures[0] ?? new Error("編集に失敗しました");
     }
 
     const adminClient = createAdminSupabaseClient();
-    await saveGenerationHistory(adminClient, user.id, prompt, url, costInfo, creditsNeeded);
-    const credits = await decrementCredits(adminClient, shop.id, currentCredits, creditsNeeded);
+    // 履歴は出力ごとに 1 件（credits_used は 1 枚ぶん）。1 件の保存失敗で成功済みの画像を失わないよう個別に扱う。
+    for (const output of succeeded) {
+      try {
+        await saveGenerationHistory(adminClient, user.id, prompt, output.url, costInfo, creditsPerImage);
+      } catch (historyError) {
+        console.error("edit history save failed", getErrorMessage(historyError));
+      }
+    }
+    // 消費するのは成功した枚数ぶんだけ（失敗した分は消費しない）
+    const creditsCharged = creditsPerImage * succeeded.length;
+    const credits = await decrementCredits(adminClient, shop.id, currentCredits, creditsCharged);
 
     return NextResponse.json({
-      url,
-      revisedPrompt,
+      url: succeeded[0].url,
+      urls: succeeded.map((output) => output.url),
+      revisedPrompt: succeeded[0].revisedPrompt,
       credits,
+      requested: outputCount,
+      failed: outputCount - succeeded.length,
+      failedMessage: failures.length > 0 ? (failures[0] instanceof Error ? failures[0].message : String(failures[0])) : null,
+      creditsCharged,
     });
   } catch (error) {
     const msg = getErrorMessage(error);

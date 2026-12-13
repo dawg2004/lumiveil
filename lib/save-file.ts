@@ -97,3 +97,81 @@ export async function saveFileAs(url: string, sourceName: string | null | undefi
   a.remove();
   URL.revokeObjectURL(objectUrl);
 }
+
+
+// ---- 複数ファイルのまとめ保存（画像編集の「全て保存」）----
+
+/** 保存・共有用に、画像 URL を File として取得する */
+export async function fetchImageAsFile(url: string, fileName: string): Promise<File> {
+  const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error("ファイルを取得できませんでした");
+  }
+  const blob = await response.blob();
+  return new File([blob], fileName, { type: blob.type || "image/jpeg" });
+}
+
+export type SaveAllResult = "shared" | "folder" | "downloaded" | "cancelled";
+
+/**
+ * 複数のファイルをまとめて保存する。
+ * - スマホ（タッチ端末）: 共有シートに全ファイルを一度に渡す（「○枚の画像を保存」で写真アプリにまとめて保存できる）
+ * - PC（Chrome / Edge）: 保存先フォルダを 1 回選ぶだけで全ファイルを書き込む
+ * - それ以外: 少しずつ間隔をあけて順番にダウンロードする
+ * ※ files は事前に取得しておくこと（共有シートはタップ直後でないと開けないため、ここで通信しない）
+ */
+export async function saveFilesAll(files: File[]): Promise<SaveAllResult> {
+  if (files.length === 0) return "cancelled";
+
+  if (isTouchDevice()) {
+    const nav = navigator as Navigator & {
+      canShare?: (data: { files?: File[] }) => boolean;
+      share?: (data: { files?: File[]; title?: string }) => Promise<void>;
+    };
+    if (typeof nav.share === "function" && typeof nav.canShare === "function" && nav.canShare({ files })) {
+      try {
+        await nav.share({ files });
+        return "shared";
+      } catch (error) {
+        if (error instanceof DOMException && error.name === "AbortError") return "cancelled";
+        // 共有に失敗したら下のダウンロードにフォールバック
+      }
+    }
+  } else {
+    const win = window as Window & {
+      showDirectoryPicker?: (options?: { id?: string; mode?: "readwrite" }) => Promise<{
+        getFileHandle: (name: string, options?: { create?: boolean }) => Promise<{
+          createWritable: () => Promise<{ write: (data: Blob) => Promise<void>; close: () => Promise<void> }>;
+        }>;
+      }>;
+    };
+    if (win.showDirectoryPicker) {
+      try {
+        const directory = await win.showDirectoryPicker({ id: "lumiveil-image", mode: "readwrite" });
+        for (const file of files) {
+          const handle = await directory.getFileHandle(file.name, { create: true });
+          const writable = await handle.createWritable();
+          await writable.write(file);
+          await writable.close();
+        }
+        return "folder";
+      } catch (error) {
+        if (error instanceof DOMException && error.name === "AbortError") return "cancelled";
+        // フォルダに書き込めなかった場合は下のダウンロードにフォールバック
+      }
+    }
+  }
+
+  for (let i = 0; i < files.length; i++) {
+    if (i > 0) await new Promise((resolve) => setTimeout(resolve, 450));
+    const objectUrl = URL.createObjectURL(files[i]);
+    const a = document.createElement("a");
+    a.href = objectUrl;
+    a.download = files[i].name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 10_000);
+  }
+  return "downloaded";
+}

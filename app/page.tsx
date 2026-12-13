@@ -5,7 +5,7 @@ import { TOPUP_PACKS, type TopupPackId } from "@/lib/credit-packs";
 import { createClient } from "@/lib/supabase";
 import { type CSSProperties, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { GATED_TABS } from "@/lib/access-control";
-import { saveFileAs } from "@/lib/save-file";
+import { fetchImageAsFile, saveFileAs, saveFilesAll } from "@/lib/save-file";
 import { MAX_FAVORITES } from "@/lib/favorites";
 import { creditsForGeneration, editTabCredits, faceswapCredits, textToImageCredits, videoTabCredits } from "@/lib/pricing";
 import { MODEL_IDS } from "@/lib/generation-cost";
@@ -169,6 +169,13 @@ function BlockedKeywordWarning({ prompt, keywords }: { prompt: string; keywords:
   );
 }
 
+/** ファイル名用の日時（端末のローカル時間）。例: 20261213-205930 */
+function localFileStamp() {
+  const d = new Date();
+  const p = (n: number) => String(n).padStart(2, "0");
+  return d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + "-" + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds());
+}
+
 const SESSION_EXPIRED_MESSAGE = "ログインが切れています。もう一度ログインしてください。";
 const SESSION_EXPIRED_EVENT = "lumiveil:session-expired";
 
@@ -231,6 +238,13 @@ export default function Home() {
   const [editModel, setEditModel] = useState<EditModel>("seedream55");
   const [editLoading, setEditLoading] = useState(false);
   const [editResult, setEditResult] = useState<string | null>(null);
+  // 1 回の実行で出す枚数（1〜4）。2 枚以上のときの結果は editResults に入れ、グリッドで表示する（1 枚のときは従来の editResult 表示）
+  const [editOutputCount, setEditOutputCount] = useState<1 | 2 | 3 | 4>(1);
+  const [editResults, setEditResults] = useState<string[]>([]);
+  const [editLightbox, setEditLightbox] = useState<string | null>(null);
+  const [editSavingAll, setEditSavingAll] = useState(false);
+  // 「全て保存」「保存」で共有シートをタップ直後に開けるよう、結果画像を先に File として取得しておく
+  const editResultFilesRef = useRef<Map<string, File>>(new Map());
   const [editStatus, setEditStatus] = useState("");
   // ログイン切れ（API が 401 を返した）ときに全タブ共通で再ログインの案内を出す
   const [sessionExpired, setSessionExpired] = useState(false);
@@ -1025,6 +1039,8 @@ export default function Home() {
     setEditFile(file);
     setEditSrc(URL.createObjectURL(file));
     setEditResult(null);
+    setEditResults([]);
+    setEditLightbox(null);
     setEditStatus("");
   }, []);
 
@@ -1045,28 +1061,48 @@ export default function Home() {
         editModel === "flux" ? "FLUX.1 Kontext で編集中..." :
         "Grok Imagine で編集中..."
       );
+      if (editOutputCount > 1) {
+        setEditStatus(prev => prev.replace("で編集中...", "で" + editOutputCount + "枚を同時に編集中..."));
+      }
       formData.append("model", editModel);
       formData.append("resolution", editResolution);
       formData.append("aspect_ratio", editAspectRatio);
+      if (editOutputCount > 1) formData.append("output_count", String(editOutputCount));
       if (editModel === "qwen" || editModel === "seedream55" || editModel === "seedream" || editModel === "flux") formData.append("provider", editModel);
       const res = await fetch("/api/edit", { method: "POST", body: formData });
       const data = await parseJsonResponse(res);
       if (!res.ok || data.error) throw new Error(data.error ?? "編集に失敗しました");
-      setEditResult(data.url);
-      lastSavedEditResultRef.current = data.url;
+      const urls: string[] = Array.isArray(data.urls) && data.urls.length > 0 ? data.urls : [data.url];
+      if (urls.length > 1) {
+        setEditResult(null);
+        setEditResults(urls);
+      } else {
+        setEditResult(urls[0]);
+        setEditResults([]);
+      }
+      lastSavedEditResultRef.current = urls[0];
+      if (data.credits != null) setCredits(data.credits);
       void loadHistory();
-      setEditStatus("編集が完了しました。");
+      const failedCount = Number(data.failed ?? 0);
+      if (failedCount > 0) {
+        const reason = typeof data.failedMessage === "string" && data.failedMessage ? "（理由: " + data.failedMessage.slice(0, 120) + "）" : "";
+        setEditStatus(editOutputCount + "枚中" + failedCount + "枚は失敗しました（クレジットは消費されていません）。" + reason);
+      } else {
+        setEditStatus("編集が完了しました。");
+      }
     } catch (error) {
       setEditStatus(error instanceof Error ? error.message : "編集に失敗しました");
     } finally {
       setEditLoading(false);
     }
-  }, [editAspectRatio, editFile, editModel, editPrompt, editResolution, getAuthToken, loadHistory]);
+  }, [editAspectRatio, editFile, editModel, editOutputCount, editPrompt, editResolution, getAuthToken, loadHistory]);
 
   const resetEdit = useCallback(() => {
     setEditFile(null);
     setEditSrc(null);
     setEditResult(null);
+    setEditResults([]);
+    setEditLightbox(null);
     setEditStatus("");
   }, []);
 
@@ -1217,10 +1253,11 @@ export default function Home() {
     }
   }, [analyzeResult, handleVideoUpload]);
 
-  const useEditResultForFurtherEdit = useCallback(async () => {
-    if (!editResult) return;
+  const useEditResultForFurtherEdit = useCallback(async (url?: string | null) => {
+    const target = url ?? editResult;
+    if (!target) return;
     try {
-      const resp = await fetch(editResult);
+      const resp = await fetch(target);
       const blob = await resp.blob();
       const file = new File([blob], "edit-result.jpg", { type: blob.type || "image/jpeg" });
       handleEditUpload(file);
@@ -1229,6 +1266,59 @@ export default function Home() {
       setEditStatus("画像の読み込みに失敗しました");
     }
   }, [editResult, handleEditUpload]);
+
+  // 複数枚の結果を先に File として取得しておく（共有シートはタップ直後でないと開けないため）
+  useEffect(() => {
+    if (editResults.length < 2) return;
+    let cancelled = false;
+    const cache = editResultFilesRef.current;
+    editResults.forEach((url, index) => {
+      if (cache.has(url)) return;
+      const stamp = localFileStamp();
+      void fetchImageAsFile(url, "lumiveil-edit-" + stamp + "-" + (index + 1) + ".jpg")
+        .then(file => { if (!cancelled) cache.set(url, file); })
+        .catch(() => { /* 保存時に再取得する */ });
+    });
+    return () => { cancelled = true; };
+  }, [editResults]);
+
+  // 複数枚の結果が出たら、スマホでも結果が見える位置までスクロールする
+  useEffect(() => {
+    if (editResults.length < 2) return;
+    const frame = requestAnimationFrame(() => {
+      document.getElementById("edit-results-anchor")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [editResults]);
+
+  useEffect(() => {
+    if (!editLightbox) return;
+    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") setEditLightbox(null); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [editLightbox]);
+
+  const saveAllEditResults = useCallback(async () => {
+    if (editResults.length === 0 || editSavingAll) return;
+    setEditSavingAll(true);
+    try {
+      const stamp = localFileStamp();
+      const files: File[] = [];
+      for (let i = 0; i < editResults.length; i++) {
+        const url = editResults[i];
+        const cached = editResultFilesRef.current.get(url);
+        files.push(cached ?? await fetchImageAsFile(url, "lumiveil-edit-" + stamp + "-" + (i + 1) + ".jpg"));
+      }
+      const result = await saveFilesAll(files);
+      if (result === "shared") setEditStatus("共有シートから「" + files.length + "枚の画像を保存」を選ぶと、写真にまとめて保存できます。");
+      else if (result === "folder") setEditStatus(files.length + "枚を選んだフォルダに保存しました。");
+      else if (result === "downloaded") setEditStatus(files.length + "枚のダウンロードを開始しました。");
+    } catch (error) {
+      setEditStatus(error instanceof Error ? "保存に失敗しました: " + error.message : "保存に失敗しました");
+    } finally {
+      setEditSavingAll(false);
+    }
+  }, [editResults, editSavingAll]);
 
   const submitVideo = useCallback(async () => {
     if (!videoFile) return;
@@ -1588,8 +1678,8 @@ export default function Home() {
     switch (tab) {
       case "edit":
         return {
-          label: editLoading ? "編集中..." : "画像編集する",
-          credits: editTabCredits(editModel, editModel === "grok" || editModel === "seedream55" ? editResolution : "2k"),
+          label: editLoading ? "編集中..." : editOutputCount > 1 ? "画像編集する（" + editOutputCount + "枚）" : "画像編集する",
+          credits: editTabCredits(editModel, editModel === "grok" || editModel === "seedream55" ? editResolution : "2k") * editOutputCount,
           disabled: !editFile || !editPrompt.trim() || editLoading,
           onClick: () => void submitEdit(),
         };
@@ -3451,6 +3541,79 @@ export default function Home() {
                     </div>
                   </div>
                 ) : null}
+
+                {editResults.length > 1 ? (
+                  <div id="edit-results-anchor" style={{ marginTop: 20, scrollMarginTop: 64 }}>
+                    <div style={{ ...sectionLabelStyle, marginBottom: 10 }}>編集後（{editResults.length}枚）</div>
+                    <div className="edit-result-grid" style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 10 }}>
+                      {editResults.map((url, index) => (
+                        <div key={url} style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0 }}>
+                          <button
+                            type="button"
+                            onClick={() => setEditLightbox(url)}
+                            aria-label={(index + 1) + "枚目を大きく表示"}
+                            style={{ padding: 0, border: "1px solid rgba(255,255,255,0.08)", borderRadius: 10, overflow: "hidden", background: "#000", cursor: "zoom-in", display: "block", width: "100%" }}
+                          >
+                            <img src={url} alt={"編集後 " + (index + 1)} style={{ width: "100%", maxHeight: 320, objectFit: "contain", display: "block" }} />
+                          </button>
+                          <div style={{ display: "flex", gap: 6 }}>
+                            <button
+                              onClick={() => void saveFileAs(url, editFile?.name, "edit-" + (index + 1) + ".jpg")}
+                              style={{ ...actionButtonStyle, minWidth: 0 }}
+                            >
+                              保存
+                            </button>
+                            <button
+                              onClick={() => void useEditResultForFurtherEdit(url)}
+                              style={{ ...smallButtonStyle, flex: 1, minWidth: 0 }}
+                            >
+                              続けて加工
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                    <div style={{ display: "flex", gap: 10, marginTop: 12, flexWrap: "wrap" }}>
+                      <button
+                        onClick={() => void saveAllEditResults()}
+                        disabled={editSavingAll}
+                        style={{ ...actionButtonStyle, flex: 2, minWidth: 140, opacity: editSavingAll ? 0.6 : 1, cursor: editSavingAll ? "wait" : "pointer" }}
+                      >
+                        {editSavingAll ? "保存の準備中..." : "全て保存（" + editResults.length + "枚）"}
+                      </button>
+                      <button onClick={() => { setEditResults([]); setEditLightbox(null); }} style={{ ...smallButtonStyle, flex: 1, minWidth: 100 }}>
+                        結果をクリア
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+
+                {editLightbox ? (
+                  <div
+                    role="dialog"
+                    aria-modal="true"
+                    aria-label="編集後の画像"
+                    onClick={() => setEditLightbox(null)}
+                    style={{ position: "fixed", inset: 0, zIndex: 200, background: "rgba(0,0,0,0.88)", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 12, padding: "16px 12px calc(16px + env(safe-area-inset-bottom))" }}
+                  >
+                    <img
+                      src={editLightbox}
+                      alt="編集後（拡大）"
+                      onClick={event => event.stopPropagation()}
+                      style={{ maxWidth: "100%", maxHeight: "calc(100dvh - 130px)", objectFit: "contain", borderRadius: 8 }}
+                    />
+                    <div onClick={event => event.stopPropagation()} style={{ display: "flex", gap: 8, width: "100%", maxWidth: 460 }}>
+                      <button onClick={() => void saveFileAs(editLightbox, editFile?.name, "edit.jpg")} style={{ ...actionButtonStyle, minWidth: 0 }}>保存</button>
+                      <button
+                        onClick={() => { const target = editLightbox; setEditLightbox(null); void useEditResultForFurtherEdit(target); }}
+                        style={{ ...smallButtonStyle, flex: 1, minWidth: 0 }}
+                      >
+                        続けて加工
+                      </button>
+                      <button onClick={() => setEditLightbox(null)} style={{ ...smallButtonStyle, flex: 1, minWidth: 0 }}>閉じる</button>
+                    </div>
+                  </div>
+                ) : null}
               </DropZone>
 
               <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
@@ -3484,7 +3647,7 @@ export default function Home() {
                           : editModel === "flux"
                             ? "接続先: fal.ai / fal-ai/flux-pro/kontext/multi"
                             : "接続先: fal.ai / xai/grok-imagine-image/v2.0/edit"}
-                    ・料金目安: {editTabCredits(editModel, editModel === "grok" || editModel === "seedream55" ? editResolution : "2k")}クレジット
+                    ・料金目安: {editTabCredits(editModel, editModel === "grok" || editModel === "seedream55" ? editResolution : "2k")}クレジット{editOutputCount > 1 ? "/枚" : ""}
                   </div>
                 </div>
 
@@ -3544,7 +3707,9 @@ export default function Home() {
                     ))}
                   </div>
                   <div style={{ marginTop: 8, fontSize: 11, color: "#6a6258" }}>
-                    料金目安: {editTabCredits(editModel, editModel === "grok" || editModel === "seedream55" ? editResolution : "2k")}クレジット。{editModel === "seedream55" || editModel === "seedream" || editModel === "qwen"
+                    料金目安: {editOutputCount > 1
+                      ? "1枚" + editTabCredits(editModel, editModel === "grok" || editModel === "seedream55" ? editResolution : "2k") + "クレジット × " + editOutputCount + "枚 = " + editTabCredits(editModel, editModel === "grok" || editModel === "seedream55" ? editResolution : "2k") * editOutputCount + "クレジット"
+                      : editTabCredits(editModel, editModel === "grok" || editModel === "seedream55" ? editResolution : "2k") + "クレジット"}。{editModel === "seedream55" || editModel === "seedream" || editModel === "qwen"
                       ? "顔を保ったまま編集するのが得意です（まれに顔が変わることがあります）。"
                       : "顔をできるだけ保つ指定を入れています（まれに顔が変わることがあります）。"}
                     {/* fal.ai 経由のモデルのときだけ表示（Seedream 5.5 Spicy は Siray 経由） */}
@@ -3555,6 +3720,27 @@ export default function Home() {
                     ) : null}
                   </div>
                 </div>
+                <div style={panelStyle}>
+                  <div id="edit-output-count-label" style={sectionLabelStyle}>出力枚数</div>
+                  <div role="group" aria-labelledby="edit-output-count-label" style={buttonRowStyle}>
+                    {([1, 2, 3, 4] as const).map(count => (
+                      <button
+                        key={count}
+                        onClick={() => setEditOutputCount(count)}
+                        aria-pressed={editOutputCount === count}
+                        style={{ ...choiceButtonStyle(editOutputCount === count), minWidth: 56 }}
+                      >
+                        {count}枚
+                      </button>
+                    ))}
+                  </div>
+                  <div style={{ marginTop: 8, fontSize: 11, color: "#6a6258" }}>
+                    {editOutputCount > 1
+                      ? editOutputCount + "枚を同時に生成します。料金は成功した枚数ぶんだけかかります（失敗した分は消費されません）。"
+                      : "1回で最大4枚まで同時に生成できます。"}
+                  </div>
+                </div>
+
                 <div style={panelStyle}>
                   {editStatus ? (
                     <div
@@ -3580,7 +3766,9 @@ export default function Home() {
                       cursor: !editFile || !editPrompt.trim() || editLoading ? "not-allowed" : "pointer",
                     }}
                   >
-                    {editLoading ? "編集中..." : "画像編集する"}
+                    {editLoading ? "編集中..." : editOutputCount > 1
+                      ? "画像編集する（" + editOutputCount + "枚・" + editTabCredits(editModel, editModel === "grok" || editModel === "seedream55" ? editResolution : "2k") * editOutputCount + "クレジット）"
+                      : "画像編集する"}
                   </button>
                   <button onClick={resetEdit} style={{ ...smallButtonStyle, width: "100%", marginTop: 10 }}>
                     リセット
