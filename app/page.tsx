@@ -6,6 +6,7 @@ import { createClient } from "@/lib/supabase";
 import { type CSSProperties, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { GATED_TABS } from "@/lib/access-control";
 import { saveFileAs } from "@/lib/save-file";
+import { MAX_FAVORITES } from "@/lib/favorites";
 import { creditsForGeneration, editTabCredits, faceswapCredits, textToImageCredits, videoTabCredits } from "@/lib/pricing";
 import { MODEL_IDS } from "@/lib/generation-cost";
 import {
@@ -557,6 +558,17 @@ export default function Home() {
   const addFavorite = useCallback(async (prompt: string) => {
     const trimmed = prompt.trim();
     if (!trimmed) return;
+    if (promptFavorites.some(f => f.prompt === trimmed)) return;
+    // 上限に達している場合は、いちばん古いお気に入りが削除されることを確認する
+    if (promptFavorites.length >= MAX_FAVORITES) {
+      const oldest = promptFavorites[promptFavorites.length - 1]?.prompt ?? "";
+      const oldestChars = Array.from(oldest);
+      const preview = oldestChars.length > 20 ? `${oldestChars.slice(0, 20).join("")}…` : oldest;
+      const ok = window.confirm(
+        `お気に入りは最大${MAX_FAVORITES}件です。いちばん古いお気に入り「${preview}」が削除されます。追加しますか？`
+      );
+      if (!ok) return;
+    }
     setPromptFavorites(prev => {
       if (prev.some(f => f.prompt === trimmed)) return prev;
       const tempId = `tmp_${Date.now()}`;
@@ -571,9 +583,9 @@ export default function Home() {
           })
           .catch(() => {});
       }).catch(() => {});
-      return [{ id: tempId, prompt: trimmed }, ...prev].slice(0, 30);
+      return [{ id: tempId, prompt: trimmed }, ...prev].slice(0, MAX_FAVORITES);
     });
-  }, [getAuthToken]);
+  }, [getAuthToken, promptFavorites]);
   const removeFavorite = useCallback(async (index: number) => {
     let itemId: string | undefined;
     setPromptFavorites(prev => {
@@ -4381,7 +4393,7 @@ function FavoritesPanel({
               border: "1px solid rgba(155,140,90,0.5)", background: isOpen ? "rgba(155,140,90,0.2)" : "rgba(155,140,90,0.08)", color: "#7a6a40",
             }}
           >
-            お気に入り {isOpen ? "▲" : "▼"} ({favorites.length})
+            お気に入り {isOpen ? "▲" : "▼"} ({favorites.length}/{MAX_FAVORITES})
           </button>
         )}
       </div>
