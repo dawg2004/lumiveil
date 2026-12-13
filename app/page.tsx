@@ -55,6 +55,8 @@ type GenerationHistoryItem = {
   media_type?: "image" | "video";
   credits_used: number | null;
   created_at: string;
+  /** 動画生成（Wan-3.0）で使ったシード */
+  seed?: number | null;
 };
 
 const NAV_ITEMS: Array<{ id: TabId; label: string; mobileLabel: string; href?: string }> = [
@@ -286,6 +288,11 @@ export default function Home() {
   const [videoResolution, setVideoResolution] = useState("480p");
   const [videoLoading, setVideoLoading] = useState(false);
   const [videoResult, setVideoResult] = useState<string | null>(null);
+  // Wan-3.0 のシード固定（既定オフ）。オフのときはサーバーがランダムなシードを決める
+  const [videoSeedFixed, setVideoSeedFixed] = useState(false);
+  const [videoSeedText, setVideoSeedText] = useState("");
+  // 直前に生成した動画で使われたシード
+  const [videoResultSeed, setVideoResultSeed] = useState<number | null>(null);
   const [videoRequestId, setVideoRequestId] = useState<string | null>(null);
   const [videoRequestId2, setVideoRequestId2] = useState<string | null>(null);
   const [videoStatus, setVideoStatus] = useState("");
@@ -925,6 +932,15 @@ export default function Home() {
     setVideoStatus("");
   }, []);
 
+  // 「このシードでもう一回」: シード固定をオンにして、そのシードを入れる
+  const reuseVideoSeed = useCallback((seed: number) => {
+    setVideoModel("siray_wan30");
+    setVideoSeedFixed(true);
+    setVideoSeedText(String(seed));
+    setTab("video");
+    setVideoStatus("シード " + seed + " をセットしました。「シード固定」オンで生成すると、似た結果になりやすくなります。");
+  }, []);
+
   // 追加の参照画像 i 番目を 1 枚目（メイン）と入れ替える
   const promoteVideoExtraImage = useCallback((index: number) => {
     const picked = videoExtraImages[index];
@@ -1343,6 +1359,13 @@ export default function Home() {
 
   const submitVideo = useCallback(async () => {
     if (!videoFile) return;
+    if (videoModel === "siray_wan30" && videoSeedFixed) {
+      const n = Number(videoSeedText.trim());
+      if (videoSeedText.trim() === "" || !Number.isInteger(n) || n < 0 || n > 2147483647) {
+        setVideoStatus("シードは 0〜2147483647 の整数で入力してください。");
+        return;
+      }
+    }
     setVideoLoading(true);
     setVideoStitchPart1(null);
     setVideoStitchPart2(null);
@@ -1378,6 +1401,7 @@ export default function Home() {
         formData.append("variant", variant);
         formData.append("audioEnable", videoAudioEnabled ? "true" : "false");
         formData.append("promptExpansion", videoPromptExpansion ? "true" : "false");
+        if (videoSeedFixed && videoSeedText.trim() !== "") formData.append("seed", videoSeedText.trim());
         formData.append("imageUrls", JSON.stringify(imageUrls));
         formData.append("videoUrls", JSON.stringify(videoUrls));
         formData.append("videoDurations", JSON.stringify(videoItems.map(v => Math.round(v.duration * 100) / 100)));
@@ -1386,6 +1410,7 @@ export default function Home() {
         const data = await parseJsonResponse(res);
         if (!res.ok || data.error) throw new Error(data.error ?? `${label}動画生成に失敗しました`);
         setVideoResult(data.url);
+        setVideoResultSeed(typeof data.seed === "number" ? data.seed : null);
         lastSavedVideoResultRef.current = data.url;
         if (data.credits != null) setCredits(data.credits);
         void loadHistory();
@@ -1432,7 +1457,7 @@ export default function Home() {
       setVideoStatus(error instanceof Error ? error.message : "エラーが発生しました");
       setVideoLoading(false);
     }
-  }, [videoDuration, videoFile, videoExtraImages, videoRefVideos, videoAudioEnabled, videoPromptExpansion, videoModel, videoPrompt, videoResolution, videoStitchMode, getAuthToken, loadHistory]);
+  }, [videoDuration, videoFile, videoExtraImages, videoRefVideos, videoAudioEnabled, videoPromptExpansion, videoSeedFixed, videoSeedText, videoModel, videoPrompt, videoResolution, videoStitchMode, getAuthToken, loadHistory]);
 
   useEffect(() => {
     const onExpired = () => setSessionExpired(true);
@@ -2652,6 +2677,7 @@ export default function Home() {
                         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, marginTop: 10 }}>
                           <span style={{ fontSize: 11, color: "#6a6258" }}>
                             {item.credits_used ?? 1} credit
+                            {isVideo && typeof item.seed === "number" ? " · シード " + item.seed : ""}
                           </span>
                           <button
                             disabled={!hasMedia || historyDownloadingId === item.id}
@@ -2672,6 +2698,15 @@ export default function Home() {
                             {historyDownloadingId === item.id ? "保存中..." : "保存"}
                           </button>
                         </div>
+                        {isVideo && typeof item.seed === "number" && (
+                          <button
+                            type="button"
+                            onClick={() => reuseVideoSeed(item.seed as number)}
+                            style={{ ...smallButtonStyle, width: "100%", marginTop: 8 }}
+                          >
+                            このシードでもう一回
+                          </button>
+                        )}
                         {!isVideo && hasMedia && (
                           <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 8 }}>
                             <button
@@ -4157,12 +4192,32 @@ export default function Home() {
                         ダウンロード
                       </button>
                       <button
-                        onClick={() => { setVideoResult(null); setVideoStatus(""); }}
+                        onClick={() => { setVideoResult(null); setVideoResultSeed(null); setVideoStatus(""); }}
                         style={{ ...smallButtonStyle, flex: 1 }}
                       >
                         クリア
                       </button>
                     </div>
+                    {videoModel === "siray_wan30" && videoResultSeed != null && (
+                      <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8, marginTop: 10, fontSize: 12, color: "#111" }}>
+                        <span>シード: <b>{videoResultSeed}</b></span>
+                        <button
+                          type="button"
+                          onClick={() => void navigator.clipboard?.writeText(String(videoResultSeed)).catch(() => undefined)}
+                          style={smallButtonStyle}
+                        >
+                          コピー
+                        </button>
+                        <button
+                          type="button"
+                          disabled={videoLoading}
+                          onClick={() => reuseVideoSeed(videoResultSeed)}
+                          style={{ ...smallButtonStyle, background: "#3a3028", color: "#f5f0e8" }}
+                        >
+                          このシードでもう一回
+                        </button>
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -4396,6 +4451,48 @@ export default function Home() {
                       </label>
                       <div style={{ marginTop: 6, fontSize: 11, color: "#6a6258", lineHeight: 1.6 }}>
                         オンにすると、AI がプロンプトをより詳しく書き直してから生成します。オフにすると書いたプロンプトをそのまま使うので、「顔は画像1のまま」のような指示がより忠実に反映されます。料金は変わりません。
+                      </div>
+                    </div>
+                    <div style={{ marginTop: 12, paddingTop: 12, borderTop: "1px solid rgba(0,0,0,0.1)" }}>
+                      <label style={{ display: "flex", alignItems: "center", gap: 10, cursor: videoLoading ? "not-allowed" : "pointer", fontSize: 13, color: "#111", minHeight: 32 }}>
+                        <input
+                          type="checkbox"
+                          checked={videoSeedFixed}
+                          disabled={videoLoading}
+                          onChange={e => {
+                            setVideoSeedFixed(e.target.checked);
+                            if (e.target.checked && videoSeedText.trim() === "") setVideoSeedText(String(Math.floor(Math.random() * 2147483648)));
+                          }}
+                          style={{ width: 18, height: 18, accentColor: "#b84242" }}
+                        />
+                        <span>シード固定{videoSeedFixed ? "（オン）" : "（オフ・毎回ランダム）"}</span>
+                      </label>
+                      {videoSeedFixed && (
+                        <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            pattern="[0-9]*"
+                            value={videoSeedText}
+                            disabled={videoLoading}
+                            onChange={e => setVideoSeedText(e.target.value.replace(/[^0-9]/g, "").slice(0, 10))}
+                            placeholder="0〜2147483647"
+                            aria-label="シードの値"
+                            style={{ flex: 1, minWidth: 0, padding: "10px 12px", borderRadius: 8, background: "rgba(0,0,0,0.08)", border: "1px solid #a89e8e", color: "#111", fontSize: 14, fontFamily: "inherit" }}
+                          />
+                          <button
+                            type="button"
+                            disabled={videoLoading}
+                            onClick={() => setVideoSeedText(String(Math.floor(Math.random() * 2147483648)))}
+                            aria-label="シードをランダムに決める"
+                            style={{ ...smallButtonStyle, minWidth: 48, minHeight: 42, fontSize: 18 }}
+                          >
+                            🎲
+                          </button>
+                        </div>
+                      )}
+                      <div style={{ marginTop: 6, fontSize: 11, color: "#6a6258", lineHeight: 1.6 }}>
+                        同じシード＋同じ設定なら似た結果になります。プロンプトを少し変えて微調整したいときに便利です。オフのときも、使われたシードは生成後と履歴に表示されます。
                       </div>
                     </div>
                   </div>

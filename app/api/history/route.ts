@@ -111,6 +111,8 @@ export async function GET(req: NextRequest) {
         media_type: mediaType,
         credits_used: item.credits_used,
         created_at: item.created_at,
+        // 動画生成（Wan-3.0）で使ったシード。settings（jsonb）に保存している。無ければ null
+        seed: typeof item?.settings?.seed === "number" ? item.settings.seed : null,
       };
     });
 
