@@ -203,6 +203,10 @@ export async function POST(req: NextRequest) {
     // 音声あり（audio_enable）。Siray の仕様には既定値が書かれていないので必ず明示して送る。未指定なら音声あり。
     const audioRaw = formData.get("audioEnable");
     const audioEnable = !(audioRaw === "false" || audioRaw === "0");
+    // プロンプト自動拡張（prompt_expansion_enable）。省略すると Siray 側の既定 true になるので必ず明示して送る。
+    // クライアントの値が無いときはオフ（既定オフ）。
+    const expansionRaw = formData.get("promptExpansion");
+    const promptExpansion = expansionRaw === "true" || expansionRaw === "1";
 
     if (!prompt) return NextResponse.json({ error: "prompt が必要です" }, { status: 400 });
     if (!variant.resolutions.includes(resolution)) {
@@ -285,6 +289,7 @@ export async function POST(req: NextRequest) {
         size: resolution,
         aspect_ratio: "adaptive",
         audio_enable: audioEnable,
+        prompt_expansion_enable: promptExpansion,
         seed: -1,
       });
       const resultUrl = submitted.taskId
