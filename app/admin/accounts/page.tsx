@@ -34,6 +34,21 @@ type AdminAccount = {
   last_login_ip: string | null;
 };
 
+type ApiBalance = {
+  id: string;
+  label: string;
+  ok: boolean;
+  balance: number | null;
+  currency: string;
+  reason?: string;
+  note?: string;
+};
+
+const API_BALANCE_PROVIDERS: { id: string; label: string }[] = [
+  { id: "siray", label: "Siray" },
+  { id: "fal", label: "fal" },
+];
+
 type DraftMap = Record<string, {
   credits: string;
   plan: string;
@@ -56,6 +71,10 @@ export default function AdminAccountsPage() {
   const [pwSavingId, setPwSavingId] = useState<string | null>(null);
   const [pwStatus, setPwStatus] = useState("");
   const [pwIsError, setPwIsError] = useState(false);
+
+  const [apiBalances, setApiBalances] = useState<ApiBalance[]>([]);
+  const [apiBalancesLoading, setApiBalancesLoading] = useState(true);
+  const [apiBalancesError, setApiBalancesError] = useState("");
 
   const [keywords, setKeywords] = useState<BlockedKeyword[]>([]);
   const [keywordsLoading, setKeywordsLoading] = useState(false);
@@ -116,9 +135,28 @@ export default function AdminAccountsPage() {
     }
   }, []);
 
+  const loadApiBalances = useCallback(async () => {
+    setApiBalancesLoading(true);
+    setApiBalancesError("");
+    try {
+      const res = await fetch("/api/admin/api-balances", { cache: "no-store" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.error) {
+        throw new Error(data.error ?? "API残高を取得できませんでした");
+      }
+      setApiBalances(Array.isArray(data.providers) ? data.providers : []);
+    } catch (error) {
+      setApiBalances([]);
+      setApiBalancesError(error instanceof Error ? error.message : "API残高を取得できませんでした");
+    } finally {
+      setApiBalancesLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     void loadAccounts();
-  }, [loadAccounts]);
+    void loadApiBalances();
+  }, [loadAccounts, loadApiBalances]);
 
   const updateDraft = useCallback((id: string, field: "credits" | "plan" | "shop_name", value: string) => {
     setDrafts(current => ({
@@ -309,7 +347,14 @@ export default function AdminAccountsPage() {
             <a href="https://fal.ai/dashboard/billing" target="_blank" rel="noreferrer" style={falLinkStyle}>FALクレジット確認</a>
             <a href="/admin" style={smallButtonStyle}>生成履歴</a>
             <a href="/" style={smallButtonStyle}>アプリへ戻る</a>
-            <button onClick={() => void loadAccounts()} disabled={loading} style={smallButtonStyle}>
+            <button
+              onClick={() => {
+                void loadAccounts();
+                void loadApiBalances();
+              }}
+              disabled={loading}
+              style={smallButtonStyle}
+            >
               {loading ? "更新中..." : "更新"}
             </button>
             <button
@@ -331,6 +376,32 @@ export default function AdminAccountsPage() {
             <div style={metricLabelStyle}>合計クレジット残高</div>
             <div style={metricValueStyle}>{totalCredits.toLocaleString("ja-JP")}</div>
           </div>
+          {API_BALANCE_PROVIDERS.map(provider => {
+            const item = apiBalances.find(b => b.id === provider.id);
+            const ok = Boolean(item?.ok) && typeof item?.balance === "number";
+            const symbol = !item || item.currency === "USD" ? "$" : `${item.currency} `;
+            const reason = item?.reason ?? apiBalancesError;
+            return (
+              <div key={provider.id} style={panelStyle} title={!ok && reason ? reason : undefined}>
+                <div style={metricLabelStyle}>{provider.label} 残高</div>
+                {apiBalancesLoading ? (
+                  <div style={{ ...metricValueStyle, color: "#6a6258", fontSize: 18 }}>取得中...</div>
+                ) : ok ? (
+                  <div style={metricValueStyle}>
+                    {symbol}{(item!.balance as number).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  </div>
+                ) : (
+                  <div style={{ ...metricValueStyle, color: "#8a4a3a", fontSize: 18 }}>取得できません</div>
+                )}
+                {!apiBalancesLoading && ok && item?.note ? (
+                  <div style={{ color: "#6a6258", fontSize: 11, marginTop: 4 }}>{item.note}</div>
+                ) : null}
+                {!apiBalancesLoading && !ok && reason ? (
+                  <div style={{ color: "#6a6258", fontSize: 11, marginTop: 4, lineHeight: 1.4 }}>{reason}</div>
+                ) : null}
+              </div>
+            );
+          })}
         </section>
 
         {confirmStatus ? (
