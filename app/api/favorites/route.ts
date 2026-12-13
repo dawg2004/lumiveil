@@ -1,8 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import { createServerSupabaseClient } from "@/lib/supabase-server";
-
-const MAX_FAVORITES = 30;
+import { MAX_FAVORITES } from "@/lib/favorites";
 
 function createBearerSupabaseClient(token: string) {
   return createClient(
