@@ -200,6 +200,9 @@ export async function POST(req: NextRequest) {
       );
     }
     const duration = durationRaw;
+    // 音声あり（audio_enable）。Siray の仕様には既定値が書かれていないので必ず明示して送る。未指定なら音声あり。
+    const audioRaw = formData.get("audioEnable");
+    const audioEnable = !(audioRaw === "false" || audioRaw === "0");
 
     if (!prompt) return NextResponse.json({ error: "prompt が必要です" }, { status: 400 });
     if (!variant.resolutions.includes(resolution)) {
@@ -281,7 +284,7 @@ export async function POST(req: NextRequest) {
         duration,
         size: resolution,
         aspect_ratio: "adaptive",
-        audio_enable: false,
+        audio_enable: audioEnable,
         seed: -1,
       });
       const resultUrl = submitted.taskId
