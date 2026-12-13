@@ -545,6 +545,7 @@ export default function StepGenerationFlow({
 
       if (!response.ok) {
         if (response.status === 413) throw new Error(TEXT.payloadTooLarge);
+        if (response.status === 401) throw new Error("ログインが切れています。もう一度ログインしてください。");
         const data = await response.json().catch(() => ({}));
         throw new Error(data.error ?? TEXT.editError);
       }
@@ -666,6 +667,7 @@ export default function StepGenerationFlow({
 
       if (!response.ok) {
         if (response.status === 413) throw new Error(TEXT.payloadTooLarge);
+        if (response.status === 401) throw new Error("ログインが切れています。もう一度ログインしてください。");
         const data = await response.json().catch(() => ({}));
         throw new Error(data.error ?? TEXT.mosaicError);
       }

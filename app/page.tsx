@@ -169,6 +169,9 @@ function BlockedKeywordWarning({ prompt, keywords }: { prompt: string; keywords:
   );
 }
 
+const SESSION_EXPIRED_MESSAGE = "ログインが切れています。もう一度ログインしてください。";
+const SESSION_EXPIRED_EVENT = "lumiveil:session-expired";
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 async function parseJsonResponse(res: Response): Promise<any> {
   const text = await res.text();
@@ -178,6 +181,10 @@ async function parseJsonResponse(res: Response): Promise<any> {
   } catch {
     if (res.status === 413) {
       return { error: "ファイルサイズが大きすぎます。画像や動画のサイズを小さくして再度お試しください。" };
+    }
+    // ログイン切れで /login に飛ばされた場合などに返るプレーンテキスト
+    if (res.status === 401 || (res.status === 404 && /login|server action/i.test(res.url + " " + text))) {
+      return { error: SESSION_EXPIRED_MESSAGE };
     }
     return { error: `サーバーエラーが発生しました (${res.status})` };
   }
@@ -225,6 +232,8 @@ export default function Home() {
   const [editLoading, setEditLoading] = useState(false);
   const [editResult, setEditResult] = useState<string | null>(null);
   const [editStatus, setEditStatus] = useState("");
+  // ログイン切れ（API が 401 を返した）ときに全タブ共通で再ログインの案内を出す
+  const [sessionExpired, setSessionExpired] = useState(false);
   // faceswap
   const [faceFile, setFaceFile] = useState<File | null>(null);
   const [faceSrc, setFaceSrc] = useState<string | null>(null);
@@ -1296,6 +1305,29 @@ export default function Home() {
   }, [videoDuration, videoFile, videoModel, videoPrompt, videoResolution, videoStitchMode, getAuthToken, loadHistory]);
 
   useEffect(() => {
+    const onExpired = () => setSessionExpired(true);
+    window.addEventListener(SESSION_EXPIRED_EVENT, onExpired);
+    // どのタブの API 呼び出しでも 401 を拾えるよう、fetch の応答を確認する（本文は読まないので各処理に影響しない）
+    const originalFetch = window.fetch;
+    const wrappedFetch: typeof window.fetch = async (...args) => {
+      const response = await originalFetch(...args);
+      try {
+        const input = args[0];
+        const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (response.status === 401 && new URL(url, window.location.href).pathname.startsWith("/api/")) {
+          window.dispatchEvent(new Event(SESSION_EXPIRED_EVENT));
+        }
+      } catch { /* ignore */ }
+      return response;
+    };
+    window.fetch = wrappedFetch;
+    return () => {
+      window.removeEventListener(SESSION_EXPIRED_EVENT, onExpired);
+      if (window.fetch === wrappedFetch) window.fetch = originalFetch;
+    };
+  }, []);
+
+  useEffect(() => {
     if (!videoRequestId) return;
     const pollVideoStatus = async () => {
       try {
@@ -1863,6 +1895,33 @@ export default function Home() {
         </div>
 
         <div className="main-content" style={{ flex: 1, padding: 16, overflowY: "auto" }}>
+          {sessionExpired ? (
+            <div
+              role="alert"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 12,
+                flexWrap: "wrap",
+                marginBottom: 14,
+                padding: "10px 14px",
+                borderRadius: 8,
+                background: "rgba(224,96,96,0.14)",
+                border: "1px solid #e06060",
+                color: "#f5dede",
+                fontSize: 13,
+              }}
+            >
+              <span>{SESSION_EXPIRED_MESSAGE}</span>
+              <a
+                href={"/login?message=" + encodeURIComponent(SESSION_EXPIRED_MESSAGE)}
+                style={{ padding: "8px 14px", borderRadius: 8, background: "#c9a84c", color: "#111", fontWeight: 600, textDecoration: "none", whiteSpace: "nowrap" }}
+              >
+                ログイン画面へ
+              </a>
+            </div>
+          ) : null}
           {tab === "generate" ? (
             <div className="layout-grid" style={{ display: "grid", gridTemplateColumns: "minmax(0, 1.15fr) minmax(0, 0.85fr)", gap: 20 }}>
               <DropZone onFile={file => handleBgUpload(file)} style={panelStyle}>
