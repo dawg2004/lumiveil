@@ -1603,6 +1603,7 @@ export default function Home() {
         .mobile-email { display: block; }
         @media (max-width: 820px) {
           .layout-grid { grid-template-columns: 1fr !important; }
+        .layout-grid > * { min-width: 0; }
         }
         .mobile-only { display: none !important; }
         @media (max-width: 680px) {
@@ -1863,7 +1864,7 @@ export default function Home() {
 
         <div className="main-content" style={{ flex: 1, padding: 16, overflowY: "auto" }}>
           {tab === "generate" ? (
-            <div className="layout-grid" style={{ display: "grid", gridTemplateColumns: "1.15fr 0.85fr", gap: 20 }}>
+            <div className="layout-grid" style={{ display: "grid", gridTemplateColumns: "minmax(0, 1.15fr) minmax(0, 0.85fr)", gap: 20 }}>
               <DropZone onFile={file => handleBgUpload(file)} style={panelStyle}>
                 <div style={sectionLabelStyle}>元画像</div>
                 <label style={uploadButtonStyle}>
@@ -2197,6 +2198,7 @@ export default function Home() {
                   favorites={promptFavorites}
                   openFor={favoritesOpenFor}
                   onToggle={id => setFavoritesOpenFor(prev => prev === id ? null : id)}
+                  onClose={() => setFavoritesOpenFor(null)}
                   onAdd={addFavorite}
                   onRemove={removeFavorite}
                   onSelect={p => setAnalyzePromptJa(p)}
@@ -2837,7 +2839,7 @@ export default function Home() {
           ) : null}
 
           {tab === "avatar" ? (
-            <div className="layout-grid" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 20 }}>
+            <div className="layout-grid" style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", gap: 20 }}>
               <div style={panelStyle}>
                 <div style={sectionLabelStyle}>キャスト情報</div>
                 <div style={{ fontSize: 18, fontWeight: 650, color: "#171717", marginBottom: 14 }}>キャスト登録</div>
@@ -2998,7 +3000,7 @@ export default function Home() {
           ) : null}
 
           {tab === "mosaic" ? (
-            <div className="layout-grid" style={{ display: "grid", gridTemplateColumns: "1.15fr 0.85fr", gap: 20 }}>
+            <div className="layout-grid" style={{ display: "grid", gridTemplateColumns: "minmax(0, 1.15fr) minmax(0, 0.85fr)", gap: 20 }}>
               <DropZone onFile={file => void handleMosaicUpload(file)} style={panelStyle}>
                 <div style={sectionLabelStyle}>プレビュー</div>
 
@@ -3286,7 +3288,7 @@ export default function Home() {
           ) : null}
 
           {tab === "edit" ? (
-            <div className="layout-grid" style={{ display: "grid", gridTemplateColumns: "1.15fr 0.85fr", gap: 20 }}>
+            <div className="layout-grid" style={{ display: "grid", gridTemplateColumns: "minmax(0, 1.15fr) minmax(0, 0.85fr)", gap: 20 }}>
               <DropZone onFile={file => handleEditUpload(file)} style={panelStyle}>
                 <div style={sectionLabelStyle}>元画像</div>
                 <label style={uploadButtonStyle}>
@@ -3451,6 +3453,7 @@ export default function Home() {
                     favorites={promptFavorites}
                     openFor={favoritesOpenFor}
                     onToggle={id => setFavoritesOpenFor(prev => prev === id ? null : id)}
+                  onClose={() => setFavoritesOpenFor(null)}
                     onAdd={addFavorite}
                     onRemove={removeFavorite}
                     onSelect={p => setEditPrompt(p)}
@@ -3529,7 +3532,7 @@ export default function Home() {
           ) : null}
 
           {tab === "faceswap" ? (
-            <div className="layout-grid" style={{ display: "grid", gridTemplateColumns: "1.15fr 0.85fr", gap: 20 }}>
+            <div className="layout-grid" style={{ display: "grid", gridTemplateColumns: "minmax(0, 1.15fr) minmax(0, 0.85fr)", gap: 20 }}>
               {/* 左カラム：画像アップロード */}
               <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
                 {/* 顔画像 */}
@@ -3768,7 +3771,7 @@ export default function Home() {
           ) : null}
 
           {tab === "video" ? (
-            <div className="layout-grid" style={{ display: "grid", gridTemplateColumns: "1.15fr 0.85fr", gap: 20 }}>
+            <div className="layout-grid" style={{ display: "grid", gridTemplateColumns: "minmax(0, 1.15fr) minmax(0, 0.85fr)", gap: 20 }}>
               <DropZone onFile={file => handleVideoUpload(file)} style={panelStyle}>
                 <div style={sectionLabelStyle}>元画像</div>
                 <label style={uploadButtonStyle}>
@@ -3953,6 +3956,7 @@ export default function Home() {
                     favorites={promptFavorites}
                     openFor={favoritesOpenFor}
                     onToggle={id => setFavoritesOpenFor(prev => prev === id ? null : id)}
+                  onClose={() => setFavoritesOpenFor(null)}
                     onAdd={addFavorite}
                     onRemove={removeFavorite}
                     onSelect={p => setVideoPrompt(p)}
@@ -4374,20 +4378,21 @@ function DropZone({ onFile, children, style }: { onFile: (f: File) => void; chil
 }
 
 function FavoritesPanel({
-  currentPrompt, panelId, favorites, openFor, onToggle, onAdd, onRemove, onSelect,
+  currentPrompt, panelId, favorites, openFor, onToggle, onClose, onAdd, onRemove, onSelect,
 }: {
   currentPrompt: string;
   panelId: string;
   favorites: { id: string; prompt: string }[];
   openFor: string | null;
   onToggle: (id: string) => void;
+  onClose: () => void;
   onAdd: (p: string) => void | Promise<void>;
   onRemove: (i: number) => void | Promise<void>;
   onSelect: (p: string) => void;
 }) {
   const isOpen = openFor === panelId;
   return (
-    <div style={{ marginTop: 6, display: "flex", flexDirection: "column", gap: 6 }}>
+    <div style={{ marginTop: 6, display: "flex", flexDirection: "column", gap: 6, minWidth: 0, maxWidth: "100%" }}>
       <div style={{ display: "flex", gap: 6 }}>
         <button
           type="button"
@@ -4416,17 +4421,17 @@ function FavoritesPanel({
       </div>
       {isOpen && (
         <div style={{
-          maxHeight: 200, overflowY: "auto", border: "1px solid rgba(155,140,90,0.3)",
+          maxHeight: 200, overflowY: "auto", overflowX: "hidden", minWidth: 0, maxWidth: "100%", border: "1px solid rgba(155,140,90,0.3)",
           borderRadius: 8, background: "rgba(0,0,0,0.04)",
         }}>
           {favorites.map((fav, i) => (
             <div key={fav.id} style={{
-              display: "flex", alignItems: "center", gap: 6, padding: "6px 10px",
+              display: "flex", alignItems: "center", gap: 6, padding: "6px 10px", minWidth: 0, maxWidth: "100%",
               borderBottom: i < favorites.length - 1 ? "1px solid rgba(155,140,90,0.15)" : "none",
             }}>
               <button
                 type="button"
-                onClick={() => { onSelect(fav.prompt); onToggle(panelId); }}
+                onClick={() => { onSelect(fav.prompt); onClose(); }}
                 style={{ fontSize: 10, padding: "2px 8px", borderRadius: 4, cursor: "pointer", border: "1px solid #9b8c5a", background: "#9b8c5a", color: "#fff", flexShrink: 0 }}
               >
                 適用
@@ -4438,7 +4443,7 @@ function FavoritesPanel({
               >
                 ×
               </button>
-              <span style={{ flex: 1, minWidth: 0, fontSize: 11, color: "#444", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              <span title={fav.prompt} style={{ flex: 1, minWidth: 0, fontSize: 11, color: "#444", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                 {fav.prompt}
               </span>
             </div>
