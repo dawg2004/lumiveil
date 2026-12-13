@@ -34,7 +34,10 @@ export type CostResult = {
 };
 
 export const MODEL_IDS = {
+  /** fal 経由の Grok Imagine 2.0 Edit（2026-12-13 まで画像編集タブで使用。履歴の表示・料金計算のために残す） */
   grokImagineEditV20: "xai/grok-imagine-image/v2.0/edit",
+  /** Siray（siray.ai）経由の Grok Imagine Image 2 i2i（2026-12-13〜画像編集タブの Grok Imagine 2.0） */
+  sirayGrokImagineImage2I2I: "x-ai/grok-imagine-image-2-i2i",
   qwenImage2Edit: "fal-ai/qwen-image-2/edit",
   seedreamV5ProEdit: "bytedance/seedream/v5/pro/edit",
   /** fal 経由の Seedream 5.5 Edit（2026-12-13 に画像編集タブで一時使用。履歴の表示・料金計算のために残す） */
@@ -68,6 +71,7 @@ export const MODEL_IDS = {
 
 const LABELS: Record<string, string> = {
   [MODEL_IDS.grokImagineEditV20]: "Grok Imagine 2.0 (fal)",
+  [MODEL_IDS.sirayGrokImagineImage2I2I]: "Grok Imagine 2.0 (Siray)",
   [MODEL_IDS.qwenImage2Edit]: "Qwen Image Edit 2.0 (fal)",
   [MODEL_IDS.seedreamV5ProEdit]: "Seedream 5.0 Pro (fal)",
   [MODEL_IDS.seedreamV55Edit]: "Seedream 5.5 (fal)",
@@ -122,6 +126,12 @@ export function computeGenerationCost(info: GenerationCostInfo): CostResult {
       if (resolution === "2k") return { usd: round6(0.08 + 0.01 * inputs), estimated: false, label };
       if (resolution === "1.5k") return { usd: null, estimated: false, label, note: "1.5k の料金は公式に記載なし" };
       return { usd: round6(0.06 + 0.01 * inputs), estimated: false, label };
+    }
+    // Siray Grok Imagine Image 2 i2i: 画質 medium で 1k $0.042 / 1.5k $0.049 / 2k $0.056 per 枚、
+    // 入力画像は 1 枚目を含めて 1 枚ごとに $0.007（Siray の 30% オフ価格。2026-12-13 時点）。
+    case MODEL_IDS.sirayGrokImagineImage2I2I: {
+      const base = resolution === "2k" ? 0.056 : resolution === "1.5k" ? 0.049 : 0.042;
+      return { usd: round6(base + 0.007 * inputs), estimated: false, label };
     }
     // fal: $0.035 per image
     case MODEL_IDS.qwenImage2Edit:
