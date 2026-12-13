@@ -279,6 +279,8 @@ export default function Home() {
   const [videoExtraImages, setVideoExtraImages] = useState<File[]>([]);
   const [videoRefVideos, setVideoRefVideos] = useState<RefVideoItem[]>([]);
   const [videoRefMessage, setVideoRefMessage] = useState("");
+  // Wan-3.0 の音声あり（audio_enable）。既定はオン。
+  const [videoAudioEnabled, setVideoAudioEnabled] = useState(true);
   const [videoResolution, setVideoResolution] = useState("480p");
   const [videoLoading, setVideoLoading] = useState(false);
   const [videoResult, setVideoResult] = useState<string | null>(null);
@@ -1372,6 +1374,7 @@ export default function Home() {
         formData.append("duration", String(videoDuration));
         formData.append("resolution", videoResolution);
         formData.append("variant", variant);
+        formData.append("audioEnable", videoAudioEnabled ? "true" : "false");
         formData.append("imageUrls", JSON.stringify(imageUrls));
         formData.append("videoUrls", JSON.stringify(videoUrls));
         formData.append("videoDurations", JSON.stringify(videoItems.map(v => Math.round(v.duration * 100) / 100)));
@@ -1426,7 +1429,7 @@ export default function Home() {
       setVideoStatus(error instanceof Error ? error.message : "エラーが発生しました");
       setVideoLoading(false);
     }
-  }, [videoDuration, videoFile, videoExtraImages, videoRefVideos, videoModel, videoPrompt, videoResolution, videoStitchMode, getAuthToken, loadHistory]);
+  }, [videoDuration, videoFile, videoExtraImages, videoRefVideos, videoAudioEnabled, videoModel, videoPrompt, videoResolution, videoStitchMode, getAuthToken, loadHistory]);
 
   useEffect(() => {
     const onExpired = () => setSessionExpired(true);
@@ -4360,6 +4363,25 @@ export default function Home() {
                     </div>
                   )}
                 </div>
+
+                {videoModel === "siray_wan30" && (
+                  <div style={panelStyle}>
+                    <div style={sectionLabelStyle}>音声</div>
+                    <label style={{ display: "flex", alignItems: "center", gap: 10, cursor: videoLoading ? "not-allowed" : "pointer", fontSize: 13, color: "#111", minHeight: 32 }}>
+                      <input
+                        type="checkbox"
+                        checked={videoAudioEnabled}
+                        disabled={videoLoading}
+                        onChange={e => setVideoAudioEnabled(e.target.checked)}
+                        style={{ width: 18, height: 18, accentColor: "#b84242" }}
+                      />
+                      <span>音声あり{videoAudioEnabled ? "（オン）" : "（オフ・無音）"}</span>
+                    </label>
+                    <div style={{ marginTop: 6, fontSize: 11, color: "#6a6258", lineHeight: 1.6 }}>
+                      オンにすると、効果音・環境音・セリフなどを映像に合わせて生成します。参照動画の音（咀嚼音など）を参考にしてほしいときは、プロンプトに「音は動画1を参考にする」と書いてください。音声をオンにしても料金は変わりません。
+                    </div>
+                  </div>
+                )}
 
                 <div style={panelStyle}>
                   <div style={sectionLabelStyle}>解像度</div>
