@@ -15,6 +15,8 @@ import {
   type BackgroundPreset,
 } from "@/lib/background-prompts";
 import StepGenerationFlow from "@/components/StepGenerationFlow";
+import AspectRatioSelect from "@/components/AspectRatioSelect";
+import type { EditAspectRatio } from "@/lib/edit-aspect-ratio";
 
 type TabId = "generate" | "avatar" | "mosaic" | "edit" | "faceswap" | "video" | "analyze" | "history" | "plan" | "mypage" | "step";
 type MosaicBox = { x: number; y: number; width: number; height: number };
@@ -216,6 +218,8 @@ export default function Home() {
   const [editSrc, setEditSrc] = useState<string | null>(null);
   const [editPrompt, setEditPrompt] = useState("");
   const [editResolution, setEditResolution] = useState<EditResolution>("1k");
+  // 画像編集タブの「サイズ（縦横比）」。auto = 元画像に合わせる（従来の挙動）
+  const [editAspectRatio, setEditAspectRatio] = useState<EditAspectRatio>("auto");
   const [editModel, setEditModel] = useState<EditModel>("seedream55");
   const [editLoading, setEditLoading] = useState(false);
   const [editResult, setEditResult] = useState<string | null>(null);
@@ -1022,6 +1026,7 @@ export default function Home() {
       );
       formData.append("model", editModel);
       formData.append("resolution", editResolution);
+      formData.append("aspect_ratio", editAspectRatio);
       if (editModel === "qwen" || editModel === "seedream55" || editModel === "seedream" || editModel === "flux") formData.append("provider", editModel);
       const res = await fetch("/api/edit", { method: "POST", body: formData });
       const data = await parseJsonResponse(res);
@@ -1035,7 +1040,7 @@ export default function Home() {
     } finally {
       setEditLoading(false);
     }
-  }, [editFile, editModel, editPrompt, editResolution, getAuthToken, loadHistory]);
+  }, [editAspectRatio, editFile, editModel, editPrompt, editResolution, getAuthToken, loadHistory]);
 
   const resetEdit = useCallback(() => {
     setEditFile(null);
@@ -1600,6 +1605,8 @@ export default function Home() {
           /* iOS のフォーカス時ズームを防ぐ */
           .lumiveil-app input, .lumiveil-app textarea, .lumiveil-app select { font-size: 16px !important; }
           /* タップしやすい高さ（Apple 推奨 44px） */
+          .lumiveil-app .main-content .aspect-ratio-option { min-height: 44px !important; font-size: 16px !important; }
+          .lumiveil-app .main-content .aspect-ratio-trigger { font-size: 16px !important; min-height: 44px !important; }
           .lumiveil-app .main-content button, .lumiveil-app .main-content label[style*="cursor: pointer"], .lumiveil-app .main-content label[style*="cursor:pointer"] { min-height: 44px; }
           /* 小さすぎる文字を 13px 以上に */
           .lumiveil-app .main-content [style*="font-size: 9px"],
@@ -3437,6 +3444,16 @@ export default function Home() {
                     onSelect={p => setEditPrompt(p)}
                   />
                   <BlockedKeywordWarning prompt={editPrompt} keywords={blockedKeywords} />
+                </div>
+
+                <div style={panelStyle}>
+                  <div id="edit-aspect-ratio-label" style={sectionLabelStyle}>サイズ（縦横比）</div>
+                  <AspectRatioSelect value={editAspectRatio} onChange={setEditAspectRatio} labelId="edit-aspect-ratio-label" />
+                  <div style={{ marginTop: 8, fontSize: 11, color: "#6a6258" }}>
+                    {editAspectRatio === "auto"
+                      ? "元画像の縦横比に合わせて出力します。"
+                      : "出力を " + editAspectRatio + " の比率にします。元画像と比率が違う場合は、はみ出す部分が描き足し・切り取りになることがあります。"}
+                  </div>
                 </div>
 
                 <div style={panelStyle}>

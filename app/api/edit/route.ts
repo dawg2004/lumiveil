@@ -9,6 +9,13 @@ import { evaluateTabAccess, getRequestIp } from "@/lib/access-control";
 import { MODEL_IDS, buildCostSettings, type GenerationCostInfo } from "@/lib/generation-cost";
 import { creditsForGeneration, insufficientCreditsMessage } from "@/lib/pricing";
 import { fetchSirayOutput, submitSirayTask, waitForSirayTask } from "@/lib/siray";
+import {
+  SIRAY_RATIO_INDEX,
+  isEditAspectRatio,
+  qwenSizeForRatio,
+  seedreamProSizeForRatio,
+  type EditAspectRatio,
+} from "@/lib/edit-aspect-ratio";
 import { costColumnsFromSettings, insertGenerationHistory } from "@/lib/generation-history-insert";
 
 export const runtime = "nodejs";
@@ -278,11 +285,15 @@ async function callSiraySeedreamEdit(
   files: File[],
   prompt: string,
   resolution: string,
-  model: string
+  model: string,
+  aspectRatio: EditAspectRatio = "auto"
 ): Promise<{ url: string; revisedPrompt: string }> {
   const tier: "1k" | "2k" = resolution === "2k" ? "2k" : "1k";
   const imageUrls = await uploadFilesForSiray(files);
-  const size = await pickSirayImageSize(files[0], tier);
+  // 比率を指定した場合は、その比率 × 解像度の固定サイズ。未指定（auto）は従来どおり元画像に一番近いサイズ。
+  const size = aspectRatio === "auto"
+    ? await pickSirayImageSize(files[0], tier)
+    : SIRAY_SEEDREAM_SIZES[tier][SIRAY_RATIO_INDEX[aspectRatio]].size;
 
   const submitted = await submitSirayTask(apiKey, "image", {
     model,
@@ -459,6 +470,17 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "invalid resolution" }, { status: 400 });
     }
 
+    // 画像編集タブの「サイズ（縦横比）」。未指定・空は "auto"（元画像に合わせる = 従来の挙動）。許可リスト以外は拒否する。
+    const aspectRatioRaw = String(formData.get("aspect_ratio") ?? "").trim();
+    let aspectRatio: EditAspectRatio = "auto";
+    if (aspectRatioRaw) {
+      if (!isEditAspectRatio(aspectRatioRaw)) {
+        return NextResponse.json({ error: "invalid aspect_ratio" }, { status: 400 });
+      }
+      aspectRatio = aspectRatioRaw;
+    }
+    const fixedAspectRatio = aspectRatio === "auto" ? null : aspectRatio;
+
     let url: string;
     let revisedPrompt = "";
     let costInfo: GenerationCostInfo;
@@ -495,7 +517,7 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: insufficientCreditsMessage(creditsNeeded, currentCredits) }, { status: 402 });
       }
 
-      const result = await callSiraySeedreamEdit(SIRAY_KEY, files, fullPrompt, resolution, seedreamModel);
+      const result = await callSiraySeedreamEdit(SIRAY_KEY, files, fullPrompt, resolution, seedreamModel, aspectRatio);
       url = result.url;
       revisedPrompt = result.revisedPrompt;
     } else {
@@ -550,11 +572,13 @@ export async function POST(req: NextRequest) {
             num_images: 1,
             output_format: "jpeg",
             enable_safety_checker: false,
+            ...(fixedAspectRatio ? { image_size: qwenSizeForRatio(fixedAspectRatio, resolution === "2k" ? "2k" : "1k") } : {}),
           })
         : provider === "seedream"
         ? await callFalEditModel(SEEDREAM_EDIT_MODEL, "Seedream", imageUrls, fullPrompt, {
             num_images: 1,
             enable_safety_checker: false,
+            ...(fixedAspectRatio ? { image_size: seedreamProSizeForRatio(fixedAspectRatio) } : {}),
           })
         : isFlux2Provider(provider)
         ? await callFalEditModel(FLUX2_EDIT_MODELS[provider].id, FLUX2_EDIT_MODELS[provider].label, imageUrls, fullPrompt, {
@@ -578,10 +602,11 @@ export async function POST(req: NextRequest) {
             safety_tolerance: "5",
             guidance_scale: 8,
             enhance_prompt: true,
+            ...(fixedAspectRatio ? { aspect_ratio: fixedAspectRatio } : {}),
           })
         : await callFalEditModel(GROK_EDIT_MODEL, "Grok", imageUrls, fullPrompt, {
             num_images: 1,
-            aspect_ratio: "auto",
+            aspect_ratio: aspectRatio,
             resolution: toGrokImagineV20Resolution(resolution),
             output_format: "jpeg",
             quality: "auto",
