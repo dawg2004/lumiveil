@@ -62,6 +62,16 @@ export async function proxy(request: NextRequest) {
   const { data: { user } } = await supabase.auth.getUser()
 
   if (!user) {
+    // API へのリクエストはログイン画面へリダイレクトしない。
+    // リダイレクトすると fetch が POST のまま /login を呼び、「Server action not found.」(404 のプレーンテキスト) が返って
+    // 画面に「サーバーエラーが発生しました (404)」と表示されてしまうため、JSON の 401 を返す。
+    // /api/cron/* は Vercel Cron が CRON_SECRET で認証する（ログインセッションなし）ので対象外。
+    if (pathname.startsWith('/api/') && !pathname.startsWith('/api/cron/')) {
+      return NextResponse.json(
+        { error: 'ログインが切れています。もう一度ログインしてください。', code: 'SESSION_EXPIRED' },
+        { status: 401, headers: { 'Cache-Control': 'no-store, max-age=0' } }
+      )
+    }
     const url = request.nextUrl.clone()
     url.pathname = '/login'
     const redirect = NextResponse.redirect(url)
