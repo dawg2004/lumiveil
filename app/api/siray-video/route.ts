@@ -7,8 +7,25 @@ import { MODEL_IDS, buildCostSettings, type GenerationCostInfo } from "@/lib/gen
 import { creditsForGeneration, insufficientCreditsMessage } from "@/lib/pricing";
 import { costColumnsFromSettings, insertGenerationHistory } from "@/lib/generation-history-insert";
 import { submitSirayTask, waitForSirayTask } from "@/lib/siray";
+import {
+  WAN_MIN_DURATION,
+  WAN_MAX_DURATION,
+  MAX_REF_IMAGES,
+  MAX_REF_VIDEOS,
+  MAX_REF_VIDEO_BYTES,
+  MAX_REF_IMAGE_BYTES,
+  MIN_REF_VIDEO_SEC,
+  MAX_REF_VIDEO_SEC,
+  REF_BUCKET,
+  isOwnRefUrl,
+  refExtension,
+  refPublicPrefix,
+  refStoragePath,
+} from "@/lib/video-ref";
 
-// Siray（siray.ai）の動画生成。Wan 3.0 ref2v Spicy（参照画像 → 動画）。
+// Siray（siray.ai）の動画生成。Wan 3.0 ref2v Spicy（参照画像（最大10枚）・参照動画（最大5本） → 動画）。
+// 参照ファイルはブラウザから Supabase Storage へ直接アップロード済み（/api/siray-video/upload-url）で、
+// このルートには公開 URL（imageUrls / videoUrls の JSON 配列）だけが届く。
 // POST https://api.siray.ai/v1/video/generations → task_id → GET /v1/video/generations/{task_id} をポーリング。
 export const runtime = "nodejs";
 export const maxDuration = 300;
@@ -30,8 +47,8 @@ const VARIANTS: Record<string, VariantConfig> = {
     model: MODEL_IDS.sirayWan30Ref2V,
     label: "Wan-3.0",
     resolutions: ["480p", "720p", "1080p"],
-    // API は 2〜30 秒の整数に対応。UI の選択肢（5/10/15）に合わせて許可する。
-    durations: [5, 10, 15],
+    // API は 2〜30 秒の整数に対応。
+    durations: Array.from({ length: WAN_MAX_DURATION - WAN_MIN_DURATION + 1 }, (_, i) => WAN_MIN_DURATION + i),
     defaultResolution: "480p",
     defaultDuration: 5,
   },
@@ -113,6 +130,44 @@ async function saveHistory(
   }, costColumnsFromSettings(settings));
 }
 
+
+/** FormData の値（JSON 配列の文字列）を配列にする。未指定は []。不正なら null。 */
+function parseJsonArray(value: FormDataEntryValue | null): unknown[] | null {
+  if (value === null || value === "") return [];
+  if (typeof value !== "string") return null;
+  try {
+    const parsed = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 参照ファイルを HEAD で確認する（存在・サイズ・Content-Type）。問題があれば日本語のエラーを返す。 */
+async function verifyRefFiles(imageUrls: string[], videoUrls: string[]): Promise<string | null> {
+  const targets = [
+    ...imageUrls.map((url) => ({ url, kind: "image" as const })),
+    ...videoUrls.map((url) => ({ url, kind: "video" as const })),
+  ];
+  const results = await Promise.all(
+    targets.map(async ({ url, kind }) => {
+      try {
+        const res = await fetch(url, { method: "HEAD" });
+        if (!res.ok) return "参照ファイルが見つかりません。もう一度アップロードしてください";
+        const size = Number(res.headers.get("content-length") ?? 0);
+        const max = kind === "image" ? MAX_REF_IMAGE_BYTES : MAX_REF_VIDEO_BYTES;
+        if (size > max) return (kind === "image" ? "参照画像" : "参照動画") + "が大きすぎます";
+        const type = res.headers.get("content-type") ?? "";
+        if (type && !refExtension(kind, type)) return "参照ファイルの形式が不正です";
+        return null;
+      } catch {
+        return "参照ファイルを確認できませんでした。もう一度お試しください";
+      }
+    })
+  );
+  return results.find((r) => r) ?? null;
+}
+
 export async function POST(req: NextRequest) {
   try {
     // API キーは環境変数から取得する（コードに直書きしない）
@@ -130,7 +185,7 @@ export async function POST(req: NextRequest) {
     if (!access.ok) return NextResponse.json({ error: access.error }, { status: access.status });
 
     const formData = await req.formData();
-    const file = formData.get("file");
+    const legacyFile = formData.get("file");
     const prompt = String(formData.get("prompt") ?? "").trim();
     const variantKey = String(formData.get("variant") ?? "wan30_ref2v");
     const variant = VARIANTS[variantKey];
@@ -138,60 +193,123 @@ export async function POST(req: NextRequest) {
 
     const resolution = String(formData.get("resolution") ?? variant.defaultResolution);
     const durationRaw = Number(formData.get("duration") ?? variant.defaultDuration);
-    const duration = variant.durations.includes(durationRaw) ? durationRaw : variant.defaultDuration;
+    if (!Number.isInteger(durationRaw) || !variant.durations.includes(durationRaw)) {
+      return NextResponse.json(
+        { error: "動画の長さは " + WAN_MIN_DURATION + "〜" + WAN_MAX_DURATION + " 秒の整数で指定してください" },
+        { status: 400 }
+      );
+    }
+    const duration = durationRaw;
 
-    if (!(file instanceof File)) return NextResponse.json({ error: "file が必要です" }, { status: 400 });
     if (!prompt) return NextResponse.json({ error: "prompt が必要です" }, { status: 400 });
     if (!variant.resolutions.includes(resolution)) {
       return NextResponse.json({ error: "resolution が不正です" }, { status: 400 });
     }
 
-    // 実費に連動したクレジット（解像度・秒数で変わる）。アップロード・生成の前に残高を確認する。
-    const costInfo: GenerationCostInfo = {
-      model_id: variant.model,
-      duration_sec: duration,
-      resolution,
-      input_images: 1,
-    };
-    const creditsNeeded = creditsForGeneration(costInfo);
-    if (currentCredits < creditsNeeded) {
-      return NextResponse.json({ error: insufficientCreditsMessage(creditsNeeded, currentCredits) }, { status: 402 });
+    // 参照画像・参照動画の URL（自分のフォルダの Storage URL のみ許可）
+    const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL ?? "";
+    const prefix = refPublicPrefix(supabaseUrl, user.id);
+    const imageUrlsParsed = parseJsonArray(formData.get("imageUrls"));
+    const videoUrlsParsed = parseJsonArray(formData.get("videoUrls"));
+    const videoDurationsParsed = parseJsonArray(formData.get("videoDurations"));
+    if (!imageUrlsParsed || !videoUrlsParsed || !videoDurationsParsed) {
+      return NextResponse.json({ error: "参照ファイルの指定が不正です" }, { status: 400 });
     }
+    if (imageUrlsParsed.length > MAX_REF_IMAGES) {
+      return NextResponse.json({ error: "参照画像は最大" + MAX_REF_IMAGES + "枚までです" }, { status: 400 });
+    }
+    if (videoUrlsParsed.length > MAX_REF_VIDEOS) {
+      return NextResponse.json({ error: "参照動画は最大" + MAX_REF_VIDEOS + "本までです" }, { status: 400 });
+    }
+    if (!imageUrlsParsed.every((u) => isOwnRefUrl(u, prefix)) || !videoUrlsParsed.every((u) => isOwnRefUrl(u, prefix))) {
+      return NextResponse.json({ error: "参照ファイルのURLが不正です。もう一度アップロードしてください" }, { status: 400 });
+    }
+    const imageUrlsIn = imageUrlsParsed as string[];
+    const videoUrls = videoUrlsParsed as string[];
+    // 拡張子が画像／動画の種類と合っているか
+    if (imageUrlsIn.some((u) => !/\.(jpg|png|webp)$/i.test(u)) || videoUrls.some((u) => !/\.(mp4|mov)$/i.test(u))) {
+      return NextResponse.json({ error: "参照ファイルの形式が不正です" }, { status: 400 });
+    }
+    // 参照動画の長さ（クライアントが <video> から読み取った秒数）。範囲外は拒否。
+    if (videoDurationsParsed.length !== videoUrls.length) {
+      return NextResponse.json({ error: "参照動画の長さの情報が足りません" }, { status: 400 });
+    }
+    const videoDurations = videoDurationsParsed.map((v) => Number(v));
+    if (videoDurations.some((v) => !Number.isFinite(v) || v < MIN_REF_VIDEO_SEC - 0.5 || v > MAX_REF_VIDEO_SEC + 0.5)) {
+      return NextResponse.json(
+        { error: "参照動画は1本あたり " + MIN_REF_VIDEO_SEC + "〜" + MAX_REF_VIDEO_SEC + " 秒にしてください" },
+        { status: 400 }
+      );
+    }
+    const inputVideoSec = videoDurations.reduce((sum, v) => sum + v, 0);
 
-    // 参照画像（images）は URL か data URL を渡せる。公開ストレージに置いた URL を渡す。
-    const imageBuffer = Buffer.from(await file.arrayBuffer());
-    const imageUrl = await uploadBufferToStorage(imageBuffer, file.type || "image/jpeg", "image");
+    // 旧形式（file を直接送る）との互換。参照画像が 1 枚も無いときだけ使う。
+    const hasLegacyFile = legacyFile instanceof File;
+    const imageCount = imageUrlsIn.length + (imageUrlsIn.length === 0 && hasLegacyFile ? 1 : 0);
+    if (imageCount === 0) return NextResponse.json({ error: "参照画像が必要です" }, { status: 400 });
 
-    const submitted = await submitSirayTask(SIRAY_KEY, "video", {
-      model: variant.model,
-      prompt,
-      images: [imageUrl],
-      duration,
-      size: resolution,
-      aspect_ratio: "adaptive",
-      audio_enable: false,
-      seed: -1,
-    });
-    const resultUrl = submitted.taskId
-      ? await waitForSirayTask(SIRAY_KEY, "video", submitted.taskId, {
-      timeoutMs: POLL_TIMEOUT_MS,
-      firstWaitMs: 5000,
-      maxWaitMs: 10_000,
-    })
-      : (submitted.outputUrl as string);
-
-    let url = resultUrl;
+    const refPaths = [...imageUrlsIn, ...videoUrls].map(refStoragePath).filter((p): p is string => Boolean(p));
     try {
-      url = await uploadToStorage(resultUrl, "video");
-    } catch (err) {
-      console.error("Siray video storage upload failed, using original URL:", err);
+      // 実費に連動したクレジット（解像度・秒数・参照動画の秒数で変わる）。アップロード・生成の前に残高を確認する。
+      const costInfo: GenerationCostInfo = {
+        model_id: variant.model,
+        duration_sec: duration,
+        resolution,
+        input_images: imageCount,
+        input_video_sec: inputVideoSec,
+      };
+      const creditsNeeded = creditsForGeneration(costInfo);
+      if (currentCredits < creditsNeeded) {
+        return NextResponse.json({ error: insufficientCreditsMessage(creditsNeeded, currentCredits) }, { status: 402 });
+      }
+
+      // アップロード済みの参照ファイルが実在し、サイズ・種類が上限内か確認する（クライアントの申告を信用しない）
+      const checkError = await verifyRefFiles(imageUrlsIn, videoUrls);
+      if (checkError) return NextResponse.json({ error: checkError }, { status: 400 });
+
+      let imageUrls = imageUrlsIn;
+      if (imageUrls.length === 0 && legacyFile instanceof File) {
+        const imageBuffer = Buffer.from(await legacyFile.arrayBuffer());
+        imageUrls = [await uploadBufferToStorage(imageBuffer, legacyFile.type || "image/jpeg", "image")];
+      }
+
+      const submitted = await submitSirayTask(SIRAY_KEY, "video", {
+        model: variant.model,
+        prompt,
+        images: imageUrls,
+        ...(videoUrls.length > 0 ? { videos: videoUrls } : {}),
+        duration,
+        size: resolution,
+        aspect_ratio: "adaptive",
+        audio_enable: false,
+        seed: -1,
+      });
+      const resultUrl = submitted.taskId
+        ? await waitForSirayTask(SIRAY_KEY, "video", submitted.taskId, {
+            timeoutMs: POLL_TIMEOUT_MS,
+            firstWaitMs: 5000,
+            maxWaitMs: 10_000,
+          })
+        : (submitted.outputUrl as string);
+
+      let url = resultUrl;
+      try {
+        url = await uploadToStorage(resultUrl, "video");
+      } catch (err) {
+        console.error("Siray video storage upload failed, using original URL:", err);
+      }
+
+      const adminClient = createAdminSupabaseClient();
+      await saveHistory(adminClient, user.id, variant.label, prompt, url, costInfo, creditsNeeded);
+      const credits = await decrementCredits(adminClient, shop.id, currentCredits, creditsNeeded);
+
+      return NextResponse.json({ url, credits });
+    } finally {
+      // 参照ファイルは生成が終わったら（成功・失敗とも）ストレージから消す（失敗しても無視）
+      if (refPaths.length > 0) {
+        await createAdminSupabaseClient().storage.from(REF_BUCKET).remove(refPaths).catch(() => undefined);
+      }
     }
-
-    const adminClient = createAdminSupabaseClient();
-    await saveHistory(adminClient, user.id, variant.label, prompt, url, costInfo, creditsNeeded);
-    const credits = await decrementCredits(adminClient, shop.id, currentCredits, creditsNeeded);
-
-    return NextResponse.json({ url, credits });
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
     console.error("siray-video route failed:", msg);
