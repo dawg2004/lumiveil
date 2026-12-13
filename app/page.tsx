@@ -2159,7 +2159,7 @@ export default function Home() {
                     ))}
                   </div>
                   <div style={{ marginTop: 8, fontSize: 11, color: "#6a6258" }}>
-                    接続先: {bgModel === "qwen" ? "fal.ai / fal-ai/qwen-image-2/edit" : "fal.ai / xai/grok-imagine-image/v2.0/edit"}・料金目安: {editTabCredits(bgModel, "1k")}クレジット
+                    接続先: {bgModel === "qwen" ? "fal.ai / fal-ai/qwen-image-2/edit" : "Siray / x-ai/grok-imagine-image-2-i2i"}・料金目安: {editTabCredits(bgModel, "1k")}クレジット
                   </div>
                 </div>
 
@@ -3646,7 +3646,7 @@ export default function Home() {
                           ? "接続先: fal.ai / bytedance/seedream/v5/pro/edit"
                           : editModel === "flux"
                             ? "接続先: fal.ai / fal-ai/flux-pro/kontext/multi"
-                            : "接続先: fal.ai / xai/grok-imagine-image/v2.0/edit"}
+                            : "接続先: Siray / x-ai/grok-imagine-image-2-i2i"}
                     ・料金目安: {editTabCredits(editModel, editModel === "grok" || editModel === "seedream55" ? editResolution : "2k")}クレジット{editOutputCount > 1 ? "/枚" : ""}
                   </div>
                 </div>
@@ -3690,6 +3690,9 @@ export default function Home() {
                     {editAspectRatio === "auto"
                       ? "元画像の縦横比に合わせて出力します。"
                       : "出力を " + editAspectRatio + " の比率にします。元画像と比率が違う場合は、はみ出す部分が描き足し・切り取りになることがあります。"}
+                    {editModel === "grok" && editAspectRatio === "21:9" ? (
+                      <div style={{ marginTop: 4 }}>※Grok Imagine 2.0 は 21:9 に対応していないため、一番近い 20:9 で出力します。</div>
+                    ) : null}
                   </div>
                 </div>
 
@@ -3712,8 +3715,8 @@ export default function Home() {
                       : editTabCredits(editModel, editModel === "grok" || editModel === "seedream55" ? editResolution : "2k") + "クレジット"}。{editModel === "seedream55" || editModel === "seedream" || editModel === "qwen"
                       ? "顔を保ったまま編集するのが得意です（まれに顔が変わることがあります）。"
                       : "顔をできるだけ保つ指定を入れています（まれに顔が変わることがあります）。"}
-                    {/* fal.ai 経由のモデルのときだけ表示（Seedream 5.5 Spicy は Siray 経由） */}
-                    {editModel !== "seedream55" ? (
+                    {/* fal.ai 経由のモデルのときだけ表示（Seedream 5.5 Spicy と Grok Imagine 2.0 は Siray 経由） */}
+                    {editModel !== "seedream55" && editModel !== "grok" ? (
                       <div style={{ marginTop: 4, fontSize: 10, color: "#8a8072" }}>
                         ※露出の多い編集は fal.ai 側のフィルターで弾かれることがあります。
                       </div>

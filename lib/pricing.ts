@@ -96,7 +96,8 @@ export function videoTabCredits(modelKey: string, duration: number, resolution: 
 // ---- 画像編集タブ（EditModel）----
 
 const EDIT_TAB_COST_MODEL: Record<string, string> = {
-  grok: MODEL_IDS.grokImagineEditV20,
+  // 画像編集タブの Grok Imagine 2.0 は Siray 経由（2026-12-13〜）
+  grok: MODEL_IDS.sirayGrokImagineImage2I2I,
   qwen: MODEL_IDS.qwenImage2Edit,
   seedream: MODEL_IDS.seedreamV5ProEdit,
   // 画像編集タブの Seedream 5.5 は Siray の Spicy 版（ステップ生成と同じ）

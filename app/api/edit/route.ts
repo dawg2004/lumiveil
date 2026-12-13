@@ -22,11 +22,18 @@ export const runtime = "nodejs";
 export const maxDuration = 300;
 
 const FAL_KEY = process.env.FAL_API_KEY!;
-const GROK_EDIT_MODEL = "xai/grok-imagine-image/v2.0/edit";
-const GROK_V20_RESOLUTIONS = new Set(["1k", "1.5k", "2k"]);
+// Grok Imagine 2.0 は 2026-12-13 から Siray の x-ai/grok-imagine-image-2-i2i を使う（以前は fal xai/grok-imagine-image/v2.0/edit）。
+// 仕様: size（"1k" / "1.5k" / "2k"）と aspect_ratio が必須。画質は medium（low / medium から選択）。
+const SIRAY_GROK_EDIT_MODEL = MODEL_IDS.sirayGrokImagineImage2I2I;
 
-function toGrokImagineV20Resolution(resolution: string): "1k" | "1.5k" | "2k" {
-  return GROK_V20_RESOLUTIONS.has(resolution) ? (resolution as "1k" | "1.5k" | "2k") : "1k";
+function toSirayGrokSize(resolution: string): "1k" | "2k" {
+  return resolution === "2k" ? "2k" : "1k";
+}
+
+// サイズ選択の値を Siray Grok の aspect_ratio に変換する。
+// Siray の選択肢に 21:9 は無いので、一番近い 20:9 を使う。"auto" は「元画像に合わせる」。
+function toSirayGrokAspectRatio(aspectRatio: EditAspectRatio): string {
+  return aspectRatio === "21:9" ? "20:9" : aspectRatio;
 }
 const QWEN_EDIT_MODEL = "fal-ai/qwen-image-2/edit";
 const SEEDREAM_EDIT_MODEL = "bytedance/seedream/v5/pro/edit";
@@ -298,14 +305,16 @@ async function prepareSirayEdit(
 }
 
 // Siray は 1 リクエスト 1 枚。1 枚ぶんのタスク投入 → 完了待ち → 結果の保存までを行う。
+// extraBody を渡した場合はそれをリクエスト本文のベースにする（Grok 用）。未指定なら従来の Seedream Spicy の形式。
 async function runSirayEditOnce(
   apiKey: string,
   imageUrls: string[],
   size: string,
   prompt: string,
-  model: string
+  model: string,
+  extraBody?: Record<string, unknown>
 ): Promise<{ url: string; revisedPrompt: string }> {
-  const submitted = await submitSirayTask(apiKey, "image", {
+  const submitted = await submitSirayTask(apiKey, "image", extraBody ?? {
     model,
     prompt,
     images: imageUrls,
@@ -319,12 +328,12 @@ async function runSirayEditOnce(
 
   const resultResponse = await fetchSirayOutput(resultUrl, apiKey);
   if (!resultResponse.ok) {
-    throw new Error("Spicy編集の結果画像の取得に失敗しました。(" + resultResponse.status + ")");
+    throw new Error((extraBody ? "Grok編集" : "Spicy編集") + "の結果画像の取得に失敗しました。(" + resultResponse.status + ")");
   }
 
   const resultBuffer = Buffer.from(await resultResponse.arrayBuffer());
   if (await isMostlyBlackImage(resultBuffer)) {
-    throw new Error("Spicy側の安全フィルターで編集できませんでした（黒い画像が返されました）。露出や性的表現を弱めるか、別のモデルで試してください。");
+    throw new Error((extraBody ? "Grok" : "Spicy") + "側の安全フィルターで編集できませんでした（黒い画像が返されました）。露出や性的表現を弱めるか、別のモデルで試してください。");
   }
 
   const contentType = resultResponse.headers.get("content-type") || "image/jpeg";
@@ -554,6 +563,39 @@ export async function POST(req: NextRequest) {
       outputs = await runParallel(outputCount, () =>
         runSirayEditOnce(SIRAY_KEY, prepared.imageUrls, prepared.size, fullPrompt, seedreamModel)
       );
+    } else if (provider === "grok") {
+      // Grok Imagine 2.0: Siray 経由（API キーは環境変数から取得する。コードに直書きしない）
+      const SIRAY_KEY = process.env.SIRAY_API_KEY;
+      if (!SIRAY_KEY) {
+        return NextResponse.json({ error: "SIRAY_API_KEY is not configured" }, { status: 500 });
+      }
+
+      const files = [file, ...(file2 instanceof File ? [file2] : [])];
+      const grokSize = toSirayGrokSize(resolution);
+      costInfo = {
+        model_id: SIRAY_GROK_EDIT_MODEL,
+        resolution: grokSize,
+        input_images: files.length,
+      };
+      creditsPerImage = creditsForGeneration(costInfo);
+      if (currentCredits < creditsPerImage * outputCount) {
+        return NextResponse.json({ error: insufficientCreditsMessage(creditsPerImage * outputCount, currentCredits) }, { status: 402 });
+      }
+
+      // 入力画像のアップロードは 1 回だけ行い、複数枚出力の全タスクで共有する
+      const imageUrls = await uploadFilesForSiray(files);
+      const grokBody = {
+        model: SIRAY_GROK_EDIT_MODEL,
+        prompt: fullPrompt,
+        images: imageUrls,
+        size: grokSize,
+        aspect_ratio: toSirayGrokAspectRatio(aspectRatio),
+        quality: "medium",
+      };
+      // Siray は 1 リクエスト 1 枚なので、出力枚数ぶん同じタスクを並列に投げる
+      outputs = await runParallel(outputCount, () =>
+        runSirayEditOnce(SIRAY_KEY, imageUrls, grokSize, fullPrompt, SIRAY_GROK_EDIT_MODEL, grokBody)
+      );
     } else {
       if (!FAL_KEY) {
         return NextResponse.json({ error: "FAL_API_KEY is not configured" }, { status: 500 });
@@ -582,9 +624,10 @@ export async function POST(req: NextRequest) {
       } else if (provider === "flux") {
         costInfo = { model_id: MODEL_IDS.fluxKontextMulti, input_images: inputCount };
       } else {
+        // Grok は上の Siray 分岐で処理済み。ここには来ない想定だが、念のため従来の fal Grok の料金で見積もる
         costInfo = {
           model_id: MODEL_IDS.grokImagineEditV20,
-          resolution: toGrokImagineV20Resolution(resolution),
+          resolution: resolution === "2k" ? "2k" : "1k",
           input_images: inputCount,
         };
       }
@@ -639,14 +682,9 @@ export async function POST(req: NextRequest) {
             enhance_prompt: true,
             ...(fixedAspectRatio ? { aspect_ratio: fixedAspectRatio } : {}),
           })
-        : callFalEditModel(GROK_EDIT_MODEL, "Grok", imageUrls, fullPrompt, {
-            num_images: 1,
-            aspect_ratio: aspectRatio,
-            resolution: toGrokImagineV20Resolution(resolution),
-            output_format: "jpeg",
-            quality: "auto",
-            enable_safety_checker: false,
-          });
+        : (() => {
+            throw new Error("unsupported provider");
+          })();
 
       outputs = await runParallel(outputCount, generateOne);
     }

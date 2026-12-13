@@ -3,7 +3,8 @@
 // "auto" = 「元画像に合わせる」（従来の挙動。サイズ指定を上書きしない）。
 // それ以外は各モデルの API に合わせて比率を渡す:
 //   - Siray Seedream 5.5 / 5.0 Pro Spicy: size は固定リストなので、選んだ比率 × 解像度（1k/2k）の固定サイズを使う
-//   - Grok Imagine 2.0 (fal): aspect_ratio にそのまま渡す（全比率対応）
+//   - Grok Imagine 2.0 (Siray x-ai/grok-imagine-image-2-i2i): aspect_ratio に渡す（"auto" = 元画像に合わせる）。
+//     Siray の選択肢に 21:9 は無いため、21:9 は一番近い 20:9 として送る（app/api/edit/route.ts）
 //   - FLUX.1 Kontext multi (fal): aspect_ratio にそのまま渡す（全比率対応。未指定なら入力画像に合わせる）
 //   - Qwen Image Edit 2.0 (fal): image_size を { width, height } で指定（総ピクセル 512x512〜2048x2048）
 //   - Seedream v5 Pro (fal): image_size を { width, height } で指定（総ピクセル 921,600〜4,624,220）
