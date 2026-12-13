@@ -17,6 +17,8 @@ export type GenerationCostInfo = {
   duration_sec?: number | null;
   /** 入力画像の枚数 */
   input_images?: number | null;
+  /** 入力（参照）動画の合計秒数。Wan 3.0 ref2v は出力秒数に加えて入力動画も秒課金（合計 5 秒まで） */
+  input_video_sec?: number | null;
   /** FLUX.2 系: 出力のメガピクセル数（指定 image_size から計算） */
   output_megapixels?: number | null;
   /** API が返した実請求額（あれば最優先） */
@@ -102,6 +104,14 @@ export function modelLabel(modelId: string | null | undefined): string {
   return LABELS[modelId] ?? modelId;
 }
 
+/** Wan 3.0 ref2v の課金対象になる入力動画の秒数（合計を 5 秒で頭打ち、切り上げ） */
+export const WAN_INPUT_VIDEO_BILLABLE_CAP_SEC = 5;
+export function wanBillableInputVideoSec(totalSec: number | null | undefined): number {
+  const n = Number(totalSec ?? 0);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.min(WAN_INPUT_VIDEO_BILLABLE_CAP_SEC, Math.ceil(n));
+}
+
 function round6(value: number) {
   return Math.round(value * 1e6) / 1e6;
 }
@@ -169,14 +179,17 @@ export function computeGenerationCost(info: GenerationCostInfo): CostResult {
       const base = resolution === "2k" ? 0.035 : 0.02;
       return { usd: round6(base + 0.008 * inputs), estimated: false, label };
     }
-    // Siray Wan 3.0 ref2v Spicy: 秒単価 480p $0.045 / 720p $0.09 / 1080p $0.18（入力動画なし）。
+    // Siray Wan 3.0 ref2v Spicy: 秒単価 480p $0.045 / 720p $0.09 / 1080p $0.18。
+    // 公式: 「入力動画と出力動画の両方を秒数で課金。課金秒数 = 入力動画の長さ（最大 5 秒）+ 出力動画の長さ」。
+    // 入力動画 1 秒あたりの単価は出力と同じ（表: 2 秒 480p = $0.09 + $0.045/入力秒）。
     // 公式の料金表に「$0.067/$0.134/$0.269（定価？）」と「$0.045/$0.09/$0.18」の 2 系統が併記されているため、
-    // 表の見出しの $0.045/秒 側を採用し、推定扱い（画面では「約」）にする。
+    // 低い方を採用し、推定扱い（画面では「約」）にする。
     case MODEL_IDS.sirayWan30Ref2V: {
       const d = Number(info.duration_sec ?? 0);
       if (!d) return { usd: null, estimated: false, label, note: "秒数不明" };
       const rate = resolution === "1080p" ? 0.18 : resolution === "720p" ? 0.09 : 0.045;
-      return { usd: round6(rate * d), estimated: true, label, note: "公式料金表の併記価格のうち低い方で推定" };
+      const inSec = wanBillableInputVideoSec(info.input_video_sec);
+      return { usd: round6(rate * (d + inSec)), estimated: true, label, note: "公式料金表の併記価格のうち低い方で推定（入力動画秒を含む）" };
     }
     // SpicyAPI（旧）: 1k $0.036 / 1.5k $0.04 / 2k $0.072 per 枚
     case MODEL_IDS.spicySeedreamEdit: {
@@ -275,6 +288,7 @@ export function buildCostSettings(
       resolution: info.resolution ?? null,
       duration_sec: info.duration_sec ?? null,
       input_images: info.input_images ?? null,
+      input_video_sec: info.input_video_sec ?? null,
       output_megapixels: info.output_megapixels ?? null,
     },
   };

@@ -17,6 +17,9 @@ import {
 } from "@/lib/background-prompts";
 import StepGenerationFlow from "@/components/StepGenerationFlow";
 import AspectRatioSelect from "@/components/AspectRatioSelect";
+import { VideoRefPanel, type RefVideoItem } from "@/components/VideoRefPanel";
+import { uploadRefFile } from "@/lib/video-ref-client";
+import { MAX_REF_IMAGES, MAX_REF_VIDEOS, WAN_MIN_DURATION, WAN_MAX_DURATION } from "@/lib/video-ref";
 import type { EditAspectRatio } from "@/lib/edit-aspect-ratio";
 
 type TabId = "generate" | "avatar" | "mosaic" | "edit" | "faceswap" | "video" | "analyze" | "history" | "plan" | "mypage" | "step";
@@ -272,6 +275,10 @@ export default function Home() {
   const [videoModel, setVideoModel] = useState<VideoModel>("grok");
   const [videoPrompt, setVideoPrompt] = useState("");
   const [videoDuration, setVideoDuration] = useState(5);
+  // Wan-3.0（siray_wan30）の参照画像（2枚目以降）と参照動画
+  const [videoExtraImages, setVideoExtraImages] = useState<File[]>([]);
+  const [videoRefVideos, setVideoRefVideos] = useState<RefVideoItem[]>([]);
+  const [videoRefMessage, setVideoRefMessage] = useState("");
   const [videoResolution, setVideoResolution] = useState("480p");
   const [videoLoading, setVideoLoading] = useState(false);
   const [videoResult, setVideoResult] = useState<string | null>(null);
@@ -914,6 +921,16 @@ export default function Home() {
     setVideoStatus("");
   }, []);
 
+  // 追加の参照画像 i 番目を 1 枚目（メイン）と入れ替える
+  const promoteVideoExtraImage = useCallback((index: number) => {
+    const picked = videoExtraImages[index];
+    if (!picked) return;
+    const next = videoExtraImages.filter((_, k) => k !== index);
+    if (videoFile) next.splice(index, 0, videoFile);
+    setVideoExtraImages(next);
+    handleVideoUpload(picked);
+  }, [videoExtraImages, videoFile, handleVideoUpload]);
+
   const useAvatarForMosaic = useCallback(
     async (avatar: RegisteredAvatar) => {
       if (!avatar.face_image_url) {
@@ -1334,13 +1351,30 @@ export default function Home() {
       const { variant, label, endpoint } = asyncVariant;
       setVideoStatus(`${label} で生成中... (最大5分かかる場合があります)`);
       try {
+        const token = await getAuthToken();
+        // 参照画像（1枚目 = メイン）と参照動画は、本文サイズ制限を避けてブラウザから直接ストレージへアップロードする
+        const imageFiles = [videoFile, ...videoExtraImages].slice(0, MAX_REF_IMAGES);
+        const videoItems = videoRefVideos.slice(0, MAX_REF_VIDEOS);
+        const totalFiles = imageFiles.length + videoItems.length;
+        let uploaded = 0;
+        const track = async (file: File, kind: "image" | "video") => {
+          const u = await uploadRefFile(file, kind, token);
+          uploaded += 1;
+          setVideoStatus("参照ファイルをアップロード中... (" + uploaded + "/" + totalFiles + ")");
+          return u;
+        };
+        setVideoStatus("参照ファイルをアップロード中... (0/" + totalFiles + ")");
+        const imageUrls = await Promise.all(imageFiles.map(f => track(f, "image")));
+        const videoUrls = await Promise.all(videoItems.map(v => track(v.file, "video")));
+        setVideoStatus(label + " で生成中... (最大5分かかる場合があります)");
         const formData = new FormData();
-        formData.append("file", videoFile);
         formData.append("prompt", videoPrompt);
         formData.append("duration", String(videoDuration));
         formData.append("resolution", videoResolution);
         formData.append("variant", variant);
-        const token = await getAuthToken();
+        formData.append("imageUrls", JSON.stringify(imageUrls));
+        formData.append("videoUrls", JSON.stringify(videoUrls));
+        formData.append("videoDurations", JSON.stringify(videoItems.map(v => Math.round(v.duration * 100) / 100)));
         const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
         const res = await fetch(endpoint, { method: "POST", headers, body: formData });
         const data = await parseJsonResponse(res);
@@ -1392,7 +1426,7 @@ export default function Home() {
       setVideoStatus(error instanceof Error ? error.message : "エラーが発生しました");
       setVideoLoading(false);
     }
-  }, [videoDuration, videoFile, videoModel, videoPrompt, videoResolution, videoStitchMode, getAuthToken, loadHistory]);
+  }, [videoDuration, videoFile, videoExtraImages, videoRefVideos, videoModel, videoPrompt, videoResolution, videoStitchMode, getAuthToken, loadHistory]);
 
   useEffect(() => {
     const onExpired = () => setSessionExpired(true);
@@ -1673,6 +1707,9 @@ export default function Home() {
   const isMoreTabActive = !mobilePrimaryTabs.some(item => item.id === tab);
   const currentTabLabel = tab === "plan" ? "プラン・チャージ" : NAV_ITEMS.find(item => item.id === tab)?.label ?? "";
 
+  // 参照動画の合計秒数（課金は合計 5 秒までで、価格計算側で頭打ちにする）
+  const videoRefVideoSec = videoRefVideos.reduce((sum, v) => sum + v.duration, 0);
+
   // スマホ用：画面下に固定する実行ボタン（既存ボタンと同じ処理・同じ条件）
   const mobileCta: { label: string; credits: number | null; disabled: boolean; onClick: () => void } | null = (() => {
     switch (tab) {
@@ -1686,7 +1723,7 @@ export default function Home() {
       case "video":
         return {
           label: videoLoading ? "生成中..." : "動画を生成する",
-          credits: videoTabCredits(videoModel, videoDuration, videoResolution),
+          credits: videoTabCredits(videoModel, videoDuration, videoResolution, videoModel === "siray_wan30" ? videoRefVideoSec : 0),
           disabled: !videoFile || videoLoading,
           onClick: () => void submitVideo(),
         };
@@ -4082,6 +4119,20 @@ export default function Home() {
                   </div>
                 )}
 
+                {videoModel === "siray_wan30" && (
+                  <VideoRefPanel
+                    mainImage={videoFile}
+                    extraImages={videoExtraImages}
+                    refVideos={videoRefVideos}
+                    disabled={videoLoading}
+                    message={videoRefMessage}
+                    onMessage={setVideoRefMessage}
+                    onExtraImagesChange={setVideoExtraImages}
+                    onRefVideosChange={setVideoRefVideos}
+                    onPromoteImage={promoteVideoExtraImage}
+                  />
+                )}
+
                 {videoResult && (
                   <div style={{ marginTop: 20 }}>
                     <div style={{ ...sectionLabelStyle, marginBottom: 10 }}>生成された動画</div>
@@ -4160,6 +4211,8 @@ export default function Home() {
                           setVideoModel(id);
                           // Grokは最大10秒なので15秒選択中なら10秒に戻す
                           if (id === "grok" && videoDuration === 15) setVideoDuration(10);
+                          // 5/10/15 以外の秒数（Wan-3.0 の細かい指定）は他モデルでは使えないので 5 秒に戻す
+                          if (id !== "siray_wan30" && ![5, 10, 15].includes(videoDuration)) setVideoDuration(5);
                           // Wan-3.0 以外は 1080p 非対応なので選択中なら 720p に戻す
                           if (id !== "siray_wan30" && videoResolution === "1080p") setVideoResolution("720p");
                           // Grok以外に切り替えたらstitchモードをリセット
@@ -4178,7 +4231,7 @@ export default function Home() {
                         ? "xAI Grok Imagine v1.5 — 高品質・30秒ステッチ対応"
                         : videoModel === "seedance"
                           ? "ByteDance Seedance 2.0 Fast — 音声付き生成"
-                          : "Siray Wan-3.0 ref2v — 参照画像から動画生成 · 480p/720p/1080p対応"}
+                          : "Siray Wan-3.0 ref2v — 参照画像（最大10枚）・参照動画（最大5本）から動画生成 · 2〜30秒 · 480p/720p/1080p対応"}
                   </div>
                 </div>
 
@@ -4215,7 +4268,56 @@ export default function Home() {
                 </div>
 
                 <div style={panelStyle}>
-                  <div style={sectionLabelStyle}>尺</div>
+                  <div style={sectionLabelStyle}>尺{videoModel === "siray_wan30" ? "（" + WAN_MIN_DURATION + "〜" + WAN_MAX_DURATION + "秒・1秒刻み）" : ""}</div>
+                  {videoModel === "siray_wan30" ? (
+                    <div>
+                      <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                        <button
+                          type="button"
+                          aria-label="1秒短くする"
+                          disabled={videoDuration <= WAN_MIN_DURATION}
+                          onClick={() => setVideoDuration(d => Math.max(WAN_MIN_DURATION, d - 1))}
+                          style={{ ...smallButtonStyle, minWidth: 44, minHeight: 44, fontSize: 18, opacity: videoDuration <= WAN_MIN_DURATION ? 0.4 : 1 }}
+                        >
+                          −
+                        </button>
+                        <div style={{ flex: 1, textAlign: "center", fontSize: 22, fontWeight: 600, color: "#111" }}>
+                          {videoDuration}<span style={{ fontSize: 13, fontWeight: 500 }}> 秒</span>
+                        </div>
+                        <button
+                          type="button"
+                          aria-label="1秒長くする"
+                          disabled={videoDuration >= WAN_MAX_DURATION}
+                          onClick={() => setVideoDuration(d => Math.min(WAN_MAX_DURATION, d + 1))}
+                          style={{ ...smallButtonStyle, minWidth: 44, minHeight: 44, fontSize: 18, opacity: videoDuration >= WAN_MAX_DURATION ? 0.4 : 1 }}
+                        >
+                          ＋
+                        </button>
+                      </div>
+                      <input
+                        type="range"
+                        min={WAN_MIN_DURATION}
+                        max={WAN_MAX_DURATION}
+                        step={1}
+                        value={videoDuration}
+                        onChange={e => setVideoDuration(Number(e.target.value))}
+                        aria-label="動画の長さ（秒）"
+                        style={{ width: "100%", marginTop: 8, accentColor: "#c9a84c", height: 32 }}
+                      />
+                      <div style={{ ...buttonRowStyle, marginTop: 6 }}>
+                        {[3, 5, 10, 15, 20, 30].map(d => (
+                          <button
+                            key={d}
+                            type="button"
+                            onClick={() => setVideoDuration(d)}
+                            style={{ ...choiceButtonStyle(videoDuration === d), minWidth: 48, padding: "6px 0", fontSize: 11 }}
+                          >
+                            {d}秒
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  ) : (
                   <div style={buttonRowStyle}>
                     {[5, 10, 15].map(d => {
                       const disabled = videoModel === "grok" && d === 15;
@@ -4235,6 +4337,7 @@ export default function Home() {
                       );
                     })}
                   </div>
+                  )}
                   {videoModel === "grok" && (
                     <div style={{ marginTop: 6, fontSize: 11, color: "#9b8060" }}>Grokは最大10秒まで</div>
                   )}
@@ -4300,7 +4403,7 @@ export default function Home() {
                     {videoLoading ? "生成中..." : "動画を生成する"}
                   </button>
                   <div style={{ marginTop: 8, fontSize: 11, color: "#6a6258", textAlign: "center" }}>
-                    推定コスト: {videoTabCredits(videoModel, videoDuration, videoResolution)}クレジット
+                    推定コスト: {videoTabCredits(videoModel, videoDuration, videoResolution, videoModel === "siray_wan30" ? videoRefVideoSec : 0)}クレジット{videoModel === "siray_wan30" && videoRefVideos.length > 0 ? "（参照動画の秒数を含む）" : ""}
                   </div>
                 </div>
               </div>
