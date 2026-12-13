@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createClient, type SupabaseClient, type User } from "@supabase/supabase-js";
 import { createServerSupabaseClient } from "@/lib/supabase-server";
+import { readVideoHistoryParams } from "@/lib/video-history-settings";
 
 const DEFAULT_PAGE_SIZE = 500;
 const HISTORY_PREFIX = "LUMIVEIL_HISTORY::";
@@ -113,6 +114,8 @@ export async function GET(req: NextRequest) {
         created_at: item.created_at,
         // 動画生成（Wan-3.0）で使ったシード。settings（jsonb）に保存している。無ければ null
         seed: typeof item?.settings?.seed === "number" ? item.settings.seed : null,
+        // 動画の生成設定（古い履歴は分かる範囲だけ。無ければ null）
+        video_params: mediaType === "video" ? readVideoHistoryParams(item.settings) : null,
       };
     });
 

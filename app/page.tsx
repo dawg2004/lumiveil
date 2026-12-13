@@ -20,6 +20,7 @@ import AspectRatioSelect from "@/components/AspectRatioSelect";
 import { VideoRefPanel, type RefVideoItem } from "@/components/VideoRefPanel";
 import { uploadRefFile } from "@/lib/video-ref-client";
 import { MAX_REF_IMAGES, MAX_REF_VIDEOS, WAN_MIN_DURATION, WAN_MAX_DURATION } from "@/lib/video-ref";
+import { formatVideoHistoryParams, type VideoHistoryParams } from "@/lib/video-history-settings";
 import type { EditAspectRatio } from "@/lib/edit-aspect-ratio";
 
 type TabId = "generate" | "avatar" | "mosaic" | "edit" | "faceswap" | "video" | "analyze" | "history" | "plan" | "mypage" | "step";
@@ -57,6 +58,8 @@ type GenerationHistoryItem = {
   created_at: string;
   /** 動画生成（Wan-3.0）で使ったシード */
   seed?: number | null;
+  /** 動画の生成設定（古い履歴は分かる範囲だけ） */
+  video_params?: VideoHistoryParams | null;
 };
 
 const NAV_ITEMS: Array<{ id: TabId; label: string; mobileLabel: string; href?: string }> = [
@@ -143,6 +146,22 @@ function findBlockedMatches(prompt: string, keywords: Array<{ keyword: string; r
 }
 
 const LUMIVEIL_HISTORY_PREFIX = "LUMIVEIL_HISTORY::";
+/** 履歴の表示用プロンプト先頭の「Wan-3.0動画: 」などを取り除く */
+function stripVideoPromptPrefix(text: string): string {
+  return text.replace(/^(Wan-3\.0|Seedance|Grok v1\.5|Grok)動画: ?/, "");
+}
+
+/** 履歴アイテムの動画設定。video_params が無い古い項目でも seed があればそれだけ返す */
+function videoParamsOfItem(item: GenerationHistoryItem): VideoHistoryParams | null {
+  if (item.video_params) {
+    const vp = { ...item.video_params };
+    if (vp.seed === undefined && typeof item.seed === "number") vp.seed = item.seed;
+    return vp;
+  }
+  if (typeof item.seed === "number") return { model: "siray_wan30", seed: item.seed };
+  return null;
+}
+
 function extractDisplayPrompt(raw: string | null): string {
   if (!raw) return "";
   if (raw.startsWith(LUMIVEIL_HISTORY_PREFIX)) {
@@ -293,6 +312,8 @@ export default function Home() {
   const [videoSeedText, setVideoSeedText] = useState("");
   // 直前に生成した動画で使われたシード
   const [videoResultSeed, setVideoResultSeed] = useState<number | null>(null);
+  // 直前に生成した動画の設定（「同じ設定で再生成」用）
+  const [videoResultParams, setVideoResultParams] = useState<VideoHistoryParams | null>(null);
   const [videoRequestId, setVideoRequestId] = useState<string | null>(null);
   const [videoRequestId2, setVideoRequestId2] = useState<string | null>(null);
   const [videoStatus, setVideoStatus] = useState("");
@@ -932,13 +953,41 @@ export default function Home() {
     setVideoStatus("");
   }, []);
 
-  // 「このシードでもう一回」: シード固定をオンにして、そのシードを入れる
-  const reuseVideoSeed = useCallback((seed: number) => {
-    setVideoModel("siray_wan30");
-    setVideoSeedFixed(true);
-    setVideoSeedText(String(seed));
+  // 「同じ設定で再生成」: 履歴の設定を動画タブに戻す（生成は始めない）。参照ファイルは生成後に削除されるので戻せない。
+  const regenerateVideoWithSettings = useCallback((p: VideoHistoryParams) => {
+    const model: VideoModel = p.model ?? "siray_wan30";
+    setVideoModel(model);
+    if (typeof p.prompt === "string") setVideoPrompt(p.prompt);
+    if (typeof p.duration === "number" && p.duration > 0) {
+      let d = Math.round(p.duration);
+      if (model === "siray_wan30") d = Math.min(WAN_MAX_DURATION, Math.max(WAN_MIN_DURATION, d));
+      else if (![5, 10, 15].includes(d)) d = 5;
+      if (model === "grok" && d === 15) d = 10;
+      setVideoDuration(d);
+    }
+    if (typeof p.resolution === "string") {
+      const allowed = model === "siray_wan30" ? ["480p", "720p", "1080p"] : ["480p", "720p"];
+      if (allowed.includes(p.resolution)) setVideoResolution(p.resolution);
+    }
+    if (model === "siray_wan30") {
+      if (typeof p.audio_enable === "boolean") setVideoAudioEnabled(p.audio_enable);
+      if (typeof p.prompt_expansion_enable === "boolean") setVideoPromptExpansion(p.prompt_expansion_enable);
+      if (typeof p.seed === "number") {
+        setVideoSeedFixed(true);
+        setVideoSeedText(String(p.seed));
+      } else {
+        setVideoSeedFixed(false);
+      }
+    } else {
+      setVideoSeedFixed(false);
+    }
+    if (model !== "grok_v15") setVideoStitchMode(false);
+    const usedRefs = (p.ref_image_count ?? 0) > 1 || (p.ref_video_count ?? 0) > 0;
     setTab("video");
-    setVideoStatus("シード " + seed + " をセットしました。「シード固定」オンで生成すると、似た結果になりやすくなります。");
+    setVideoStatus(
+      "設定を読み込みました。内容を確認して「動画を生成する」を押してください。" +
+      (model === "siray_wan30" && usedRefs ? " 参照画像・動画は再アップロードしてね。" : " 元画像は選び直してね。")
+    );
   }, []);
 
   // 追加の参照画像 i 番目を 1 枚目（メイン）と入れ替える
@@ -1411,6 +1460,7 @@ export default function Home() {
         if (!res.ok || data.error) throw new Error(data.error ?? `${label}動画生成に失敗しました`);
         setVideoResult(data.url);
         setVideoResultSeed(typeof data.seed === "number" ? data.seed : null);
+        setVideoResultParams(data.video_params && typeof data.video_params === "object" ? data.video_params as VideoHistoryParams : null);
         lastSavedVideoResultRef.current = data.url;
         if (data.credits != null) setCredits(data.credits);
         void loadHistory();
@@ -2677,7 +2727,6 @@ export default function Home() {
                         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, marginTop: 10 }}>
                           <span style={{ fontSize: 11, color: "#6a6258" }}>
                             {item.credits_used ?? 1} credit
-                            {isVideo && typeof item.seed === "number" ? " · シード " + item.seed : ""}
                           </span>
                           <button
                             disabled={!hasMedia || historyDownloadingId === item.id}
@@ -2698,15 +2747,28 @@ export default function Home() {
                             {historyDownloadingId === item.id ? "保存中..." : "保存"}
                           </button>
                         </div>
-                        {isVideo && typeof item.seed === "number" && (
-                          <button
-                            type="button"
-                            onClick={() => reuseVideoSeed(item.seed as number)}
-                            style={{ ...smallButtonStyle, width: "100%", marginTop: 8 }}
-                          >
-                            このシードでもう一回
-                          </button>
-                        )}
+                        {isVideo && (() => {
+                          const vp = videoParamsOfItem(item);
+                          const summary = vp ? formatVideoHistoryParams(vp) : "";
+                          return (
+                            <>
+                              {summary && (
+                                <div style={{ marginTop: 6, fontSize: 11, color: "#4a4238", lineHeight: 1.6, overflowWrap: "anywhere", wordBreak: "break-word" }}>
+                                  {summary}
+                                </div>
+                              )}
+                              {vp && (vp.model || vp.duration !== undefined || vp.seed !== undefined) && (
+                                <button
+                                  type="button"
+                                  onClick={() => regenerateVideoWithSettings(vp.prompt === undefined ? { ...vp, prompt: stripVideoPromptPrefix(displayPrompt) } : vp)}
+                                  style={{ ...smallButtonStyle, width: "100%", marginTop: 8 }}
+                                >
+                                  同じ設定で再生成
+                                </button>
+                              )}
+                            </>
+                          );
+                        })()}
                         {!isVideo && hasMedia && (
                           <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 8 }}>
                             <button
@@ -4192,7 +4254,7 @@ export default function Home() {
                         ダウンロード
                       </button>
                       <button
-                        onClick={() => { setVideoResult(null); setVideoResultSeed(null); setVideoStatus(""); }}
+                        onClick={() => { setVideoResult(null); setVideoResultSeed(null); setVideoResultParams(null); setVideoStatus(""); }}
                         style={{ ...smallButtonStyle, flex: 1 }}
                       >
                         クリア
@@ -4211,10 +4273,10 @@ export default function Home() {
                         <button
                           type="button"
                           disabled={videoLoading}
-                          onClick={() => reuseVideoSeed(videoResultSeed)}
+                          onClick={() => regenerateVideoWithSettings(videoResultParams ?? { model: "siray_wan30", seed: videoResultSeed })}
                           style={{ ...smallButtonStyle, background: "#3a3028", color: "#f5f0e8" }}
                         >
-                          このシードでもう一回
+                          同じ設定で再生成
                         </button>
                       </div>
                     )}

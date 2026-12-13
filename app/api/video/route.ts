@@ -122,6 +122,15 @@ async function saveVideoHistory({
     resolution: resolution ?? null,
     input_images: 1,
   });
+  // 生成時の基本設定（履歴の表示・「同じ設定で再生成」用）。fal の動画モデルはシード指定なし。
+  settings.video_params = {
+    model: model === "seedance" || model === "grok_v15" ? model : "grok",
+    prompt,
+    ...(duration ? { duration } : {}),
+    ...(resolution ? { resolution } : {}),
+    aspect_ratio: "auto",
+    ...(model === "seedance" ? { audio_enable: true } : {}),
+  };
   const { error } = await insertGenerationHistory(adminClient, {
     shop_id: shopId,
     avatar_id: null,

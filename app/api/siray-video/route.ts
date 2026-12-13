@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { randomInt } from "crypto";
+import type { VideoHistoryParams } from "@/lib/video-history-settings";
 import { createClient, type SupabaseClient, type User } from "@supabase/supabase-js";
 import { createServerSupabaseClient } from "@/lib/supabase-server";
 import { uploadBufferToStorage, uploadToStorage } from "@/lib/upload-to-storage";
@@ -107,7 +108,8 @@ async function saveHistory(
   url: string,
   costInfo: GenerationCostInfo | undefined,
   creditsUsed: number,
-  seed?: number
+  seed?: number,
+  videoParams?: VideoHistoryParams
 ) {
   const { data: shop } = await adminClient.from("shops").select("id").eq("user_id", userId).maybeSingle();
   const shopId = shop?.id ?? userId;
@@ -125,6 +127,8 @@ async function saveHistory(
     : { media_type: "video" };
   // 使ったシードは settings（jsonb）に保存する（DB マイグレーション不要）
   if (typeof seed === "number") (settings as Record<string, unknown>).seed = seed;
+  // 生成時の設定一式（履歴の表示・「同じ設定で再生成」用）
+  if (videoParams) (settings as Record<string, unknown>).video_params = videoParams;
   await insertGenerationHistory(adminClient, {
     shop_id: shopId,
     prompt: HISTORY_PREFIX + JSON.stringify({ kind: "video", prompt: label + "動画: " + prompt, url }),
@@ -328,10 +332,23 @@ export async function POST(req: NextRequest) {
       }
 
       const adminClient = createAdminSupabaseClient();
-      await saveHistory(adminClient, user.id, variant.label, prompt, url, costInfo, creditsNeeded, seed);
+      const videoParams: VideoHistoryParams = {
+        model: "siray_wan30",
+        prompt,
+        duration,
+        resolution,
+        aspect_ratio: "adaptive",
+        audio_enable: audioEnable,
+        prompt_expansion_enable: promptExpansion,
+        seed,
+        ref_image_count: imageCount,
+        ref_video_count: videoUrls.length,
+        ref_video_sec: Math.round(inputVideoSec * 100) / 100,
+      };
+      await saveHistory(adminClient, user.id, variant.label, prompt, url, costInfo, creditsNeeded, seed, videoParams);
       const credits = await decrementCredits(adminClient, shop.id, currentCredits, creditsNeeded);
 
-      return NextResponse.json({ url, credits, seed });
+      return NextResponse.json({ url, credits, seed, video_params: videoParams });
     } finally {
       // 参照ファイルは生成が終わったら（成功・失敗とも）ストレージから消す（失敗しても無視）
       if (refPaths.length > 0) {
