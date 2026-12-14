@@ -1,14 +1,11 @@
 "use client";
 
 import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { stripModeLabel } from "@/lib/favorites";
 
 /** 履歴プロンプト先頭のモード名ラベル（「画像編集: 」「Wan-3.0動画: 」など）を取り除く */
 export function stripHistoryModeLabel(text: string): string {
-  const stripped = text.replace(
-    /^(?:画像編集|(?:Wan-3\.0(?:[ -]?Prime)?|Seedance|Grok v1\.5|Grok)動画)[:：] ?/i,
-    "",
-  );
-  return stripped.trim() ? stripped : text;
+  return stripModeLabel(text);
 }
 
 /** クリップボードへコピー（iPhone Safari などで Clipboard API が使えない場合は旧方式にフォールバック） */
