@@ -26,6 +26,9 @@ import {
 } from "@/lib/video-ref";
 
 // Siray（siray.ai）の動画生成。Wan 3.0 ref2v Spicy（参照画像（最大10枚）・参照動画（最大5本） → 動画）。
+// imageMode=start のときは Wan 3.0 i2v Spicy（スタートフレーム画像 1 枚 + 任意のエンドフレーム画像 → 動画）に切り替える。
+//   i2v の入力: image（スタート）/ end_image（エンド・任意）/ prompt / duration 2〜30 / size 480p・720p・1080p /
+//   aspect_ratio（adaptive 可）/ audio_enable / prompt_expansion_enable / seed。参照画像の追加・参照動画は無い。
 // 参照ファイルはブラウザから Supabase Storage へ直接アップロード済み（/api/siray-video/upload-url）で、
 // このルートには公開 URL（imageUrls / videoUrls の JSON 配列）だけが届く。
 // POST https://api.siray.ai/v1/video/generations → task_id → GET /v1/video/generations/{task_id} をポーリング。
@@ -255,7 +258,23 @@ export async function POST(req: NextRequest) {
     if (!imageUrlsParsed.every((u) => isOwnRefUrl(u, prefix)) || !videoUrlsParsed.every((u) => isOwnRefUrl(u, prefix))) {
       return NextResponse.json({ error: "参照ファイルのURLが不正です。もう一度アップロードしてください" }, { status: 400 });
     }
+    // 画像の使い方: reference（既定。ref2v）/ start（スタートフレーム。i2v）
+    const imageModeRaw = String(formData.get("imageMode") ?? "reference");
+    if (imageModeRaw !== "reference" && imageModeRaw !== "start") {
+      return NextResponse.json({ error: "imageMode が不正です" }, { status: 400 });
+    }
+    const startFrameMode = imageModeRaw === "start";
+    // エンドフレーム画像（スタートフレームのときだけ使える。任意）
+    const endImageRaw = formData.get("endImageUrl");
+    const endImageUrl = typeof endImageRaw === "string" && endImageRaw.trim() !== "" ? endImageRaw.trim() : null;
+    if (endImageUrl && (!startFrameMode || !isOwnRefUrl(endImageUrl, prefix) || !/\.(jpg|png|webp)$/i.test(endImageUrl))) {
+      return NextResponse.json({ error: "エンドフレームの指定が不正です（スタートフレームのときだけ使えます）" }, { status: 400 });
+    }
     const imageUrlsIn = imageUrlsParsed as string[];
+    // スタートフレームは 1 枚だけ。参照動画・追加の参照画像は i2v モデルでは使えない。
+    if (startFrameMode && (imageUrlsIn.length > 1 || (videoUrlsParsed as unknown[]).length > 0)) {
+      return NextResponse.json({ error: "スタートフレームのときは、画像1枚だけを指定できます（参照動画・追加の参照画像は使えません）" }, { status: 400 });
+    }
     const videoUrls = videoUrlsParsed as string[];
     // 拡張子が画像／動画の種類と合っているか
     if (imageUrlsIn.some((u) => !/\.(jpg|png|webp)$/i.test(u)) || videoUrls.some((u) => !/\.(mp4|mov)$/i.test(u))) {
@@ -279,14 +298,14 @@ export async function POST(req: NextRequest) {
     const imageCount = imageUrlsIn.length + (imageUrlsIn.length === 0 && hasLegacyFile ? 1 : 0);
     if (imageCount === 0) return NextResponse.json({ error: "参照画像が必要です" }, { status: 400 });
 
-    const refPaths = [...imageUrlsIn, ...videoUrls].map(refStoragePath).filter((p): p is string => Boolean(p));
+    const refPaths = [...imageUrlsIn, ...(endImageUrl ? [endImageUrl] : []), ...videoUrls].map(refStoragePath).filter((p): p is string => Boolean(p));
     try {
       // 実費に連動したクレジット（解像度・秒数・参照動画の秒数で変わる）。アップロード・生成の前に残高を確認する。
       const costInfo: GenerationCostInfo = {
-        model_id: variant.model,
+        model_id: startFrameMode ? MODEL_IDS.sirayWan30I2V : variant.model,
         duration_sec: duration,
         resolution,
-        input_images: imageCount,
+        input_images: startFrameMode ? imageCount + (endImageUrl ? 1 : 0) : imageCount,
         input_video_sec: inputVideoSec,
       };
       const creditsNeeded = creditsForGeneration(costInfo);
@@ -295,7 +314,7 @@ export async function POST(req: NextRequest) {
       }
 
       // アップロード済みの参照ファイルが実在し、サイズ・種類が上限内か確認する（クライアントの申告を信用しない）
-      const checkError = await verifyRefFiles(imageUrlsIn, videoUrls);
+      const checkError = await verifyRefFiles([...imageUrlsIn, ...(endImageUrl ? [endImageUrl] : [])], videoUrls);
       if (checkError) return NextResponse.json({ error: checkError }, { status: 400 });
 
       let imageUrls = imageUrlsIn;
@@ -305,10 +324,11 @@ export async function POST(req: NextRequest) {
       }
 
       const submitted = await submitSirayTask(SIRAY_KEY, "video", {
-        model: variant.model,
+        model: startFrameMode ? MODEL_IDS.sirayWan30I2V : variant.model,
         prompt,
-        images: imageUrls,
-        ...(videoUrls.length > 0 ? { videos: videoUrls } : {}),
+        ...(startFrameMode
+          ? { image: imageUrls[0], ...(endImageUrl ? { end_image: endImageUrl } : {}) }
+          : { images: imageUrls, ...(videoUrls.length > 0 ? { videos: videoUrls } : {}) }),
         duration,
         size: resolution,
         aspect_ratio: "adaptive",
@@ -344,6 +364,7 @@ export async function POST(req: NextRequest) {
         ref_image_count: imageCount,
         ref_video_count: videoUrls.length,
         ref_video_sec: Math.round(inputVideoSec * 100) / 100,
+        ...(startFrameMode ? { image_mode: "start" as const, has_end_frame: Boolean(endImageUrl) } : {}),
       };
       await saveHistory(adminClient, user.id, variant.label, prompt, url, costInfo, creditsNeeded, seed, videoParams);
       const credits = await decrementCredits(adminClient, shop.id, currentCredits, creditsNeeded);
