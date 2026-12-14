@@ -23,6 +23,7 @@ import { VideoFrameModePanel, type VideoImageMode } from "@/components/VideoFram
 import { MAX_REF_IMAGES, MAX_REF_VIDEOS, WAN_MIN_DURATION, WAN_MAX_DURATION } from "@/lib/video-ref";
 import { formatVideoHistoryParams, type VideoHistoryParams } from "@/lib/video-history-settings";
 import type { EditAspectRatio } from "@/lib/edit-aspect-ratio";
+import { CopyPromptButton, ExpandableHistoryPrompt, stripHistoryModeLabel } from "@/components/ExpandableHistoryPrompt";
 
 type TabId = "generate" | "avatar" | "mosaic" | "edit" | "faceswap" | "video" | "analyze" | "history" | "plan" | "mypage" | "step";
 type MosaicBox = { x: number; y: number; width: number; height: number };
@@ -2714,28 +2715,13 @@ export default function Home() {
                             minute: "2-digit",
                           })}
                         </div>
-                        <div
-                          style={{
-                            minHeight: 42,
-                            color: "#171717",
-                            fontSize: 12,
-                            lineHeight: 1.6,
-                            display: "-webkit-box",
-                            WebkitLineClamp: 2,
-                            WebkitBoxOrient: "vertical",
-                            overflow: "hidden",
-                          }}
-                        >
-                          {displayPrompt || "プロンプトなし"}
-                        </div>
+                        <ExpandableHistoryPrompt text={displayPrompt} />
                         {displayPrompt && (
                           <div style={{ display: "flex", gap: 4, marginTop: 6 }}>
-                            <button
-                              onClick={() => void navigator.clipboard.writeText(displayPrompt)}
+                            <CopyPromptButton
+                              text={stripHistoryModeLabel(displayPrompt)}
                               style={{ ...smallButtonStyle, fontSize: 10, padding: "2px 8px" }}
-                            >
-                              コピー
-                            </button>
+                            />
                             <button
                               onClick={() => void addFavorite(displayPrompt)}
                               style={{ ...smallButtonStyle, fontSize: 10, padding: "2px 8px", background: "#9b8c5a", color: "#fff", border: "1px solid #9b8c5a" }}
@@ -4963,6 +4949,35 @@ function DropZone({ onFile, children, style }: { onFile: (f: File) => void; chil
   );
 }
 
+/** お気に入り一覧のプロンプト。既定は1行で省略し、タップで全文を折り返し表示する */
+function FavoritePromptText({ text }: { text: string }) {
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <span
+      title={expanded ? undefined : text}
+      role="button"
+      tabIndex={0}
+      aria-expanded={expanded}
+      onClick={() => setExpanded(v => !v)}
+      onKeyDown={e => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          setExpanded(v => !v);
+        }
+      }}
+      style={{
+        flex: 1, minWidth: 0, fontSize: 11, color: "#444", cursor: "pointer",
+        ...(expanded
+          ? { whiteSpace: "pre-wrap" as const, overflowWrap: "anywhere" as const, wordBreak: "break-word" as const }
+          : { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const }),
+      }}
+    >
+      {text}
+      {expanded && <span style={{ marginLeft: 6, fontSize: 10, color: "#7a6a40", textDecoration: "underline" }}>▲ 閉じる</span>}
+    </span>
+  );
+}
+
 function FavoritesPanel({
   currentPrompt, panelId, favorites, openFor, onToggle, onClose, onAdd, onRemove, onSelect,
 }: {
@@ -5029,9 +5044,7 @@ function FavoritesPanel({
               >
                 ×
               </button>
-              <span title={fav.prompt} style={{ flex: 1, minWidth: 0, fontSize: 11, color: "#444", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                {fav.prompt}
-              </span>
+              <FavoritePromptText text={fav.prompt} />
             </div>
           ))}
         </div>
