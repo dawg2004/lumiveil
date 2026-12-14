@@ -6,7 +6,15 @@ import { createClient } from "@/lib/supabase";
 import { type CSSProperties, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { GATED_TABS } from "@/lib/access-control";
 import { fetchImageAsFile, saveFileAs, saveFilesAll } from "@/lib/save-file";
-import { MAX_FAVORITES } from "@/lib/favorites";
+import {
+  MAX_FAVORITES,
+  MAX_VIDEO_PRESETS,
+  stripModeLabel,
+  type FavoriteKind,
+  type VideoPreset,
+  type VideoPresetSettings,
+} from "@/lib/favorites";
+import VideoPresetPanel from "@/components/VideoPresetPanel";
 import { creditsForGeneration, editTabCredits, faceswapCredits, textToImageCredits, videoTabCredits } from "@/lib/pricing";
 import { MODEL_IDS } from "@/lib/generation-cost";
 import {
@@ -331,7 +339,8 @@ export default function Home() {
   const lastSavedVideoResultRef = useRef<string | null>(null);
   const paypalCaptureStartedRef = useRef(false);
   // favorites (state only — callbacks declared after getAuthToken)
-  const [promptFavorites, setPromptFavorites] = useState<{ id: string; prompt: string }[]>([]);
+  const [promptFavorites, setPromptFavorites] = useState<{ id: string; prompt: string; kind: FavoriteKind }[]>([]);
+  const [videoPresets, setVideoPresets] = useState<VideoPreset[]>([]);
   const [favoritesOpenFor, setFavoritesOpenFor] = useState<string | null>(null);
   // stitch mode (Grok v1.5 限定: 15秒×2本を連続生成して30秒として再生)
   const [videoStitchMode, setVideoStitchMode] = useState(false);
@@ -617,60 +626,113 @@ export default function Home() {
     [buildAdjustedPolygon, mosaicArea, mosaicBox, mosaicPrecision, mosaicRegions, mosaicSrc, mosaicStrength, mosaicTargets, getAuthToken]
   );
 
+  const favoritesHeaders = useCallback(async (json = false) => {
+    const token = await getAuthToken();
+    const headers: Record<string, string> = { ...(json ? { "Content-Type": "application/json" } : {}), ...(token ? { Authorization: "Bearer " + token } : {}) };
+    return headers;
+  }, [getAuthToken]);
   const loadFavorites = useCallback(async () => {
     try {
-      const token = await getAuthToken();
-      const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
-      const res = await fetch("/api/favorites", { headers });
+      const res = await fetch("/api/favorites", { headers: await favoritesHeaders() });
       if (!res.ok) return;
       const data = await parseJsonResponse(res);
-      setPromptFavorites(data.favorites ?? []);
+      setPromptFavorites(
+        (data.favorites ?? []).map((f: { id: string; prompt: string; kind?: FavoriteKind }) => ({ id: f.id, prompt: f.prompt, kind: f.kind === "video" ? "video" : "image" }))
+      );
+      setVideoPresets(data.presets ?? []);
     } catch { /* ignore */ }
-  }, [getAuthToken]);
-  const addFavorite = useCallback(async (prompt: string) => {
-    const trimmed = prompt.trim();
+  }, [favoritesHeaders]);
+  // kind: 画像タブ・画像履歴は "image"、動画タブ・動画履歴は "video"。保存するのはモード名ラベルを除いた本文だけ。
+  const addFavorite = useCallback(async (prompt: string, kind: FavoriteKind) => {
+    const trimmed = stripModeLabel(prompt).trim();
     if (!trimmed) return;
-    if (promptFavorites.some(f => f.prompt === trimmed)) return;
-    // 上限に達している場合は、いちばん古いお気に入りが削除されることを確認する
-    if (promptFavorites.length >= MAX_FAVORITES) {
-      const oldest = promptFavorites[promptFavorites.length - 1]?.prompt ?? "";
+    const label = kind === "video" ? "動画" : "画像";
+    if (promptFavorites.some(f => f.kind === kind && f.prompt.trim() === trimmed)) return;
+    // その種類が上限に達している場合は、いちばん古いお気に入りが削除されることを確認する
+    const sameKind = promptFavorites.filter(f => f.kind === kind);
+    if (sameKind.length >= MAX_FAVORITES) {
+      const oldest = sameKind[sameKind.length - 1]?.prompt ?? "";
       const oldestChars = Array.from(oldest);
-      const preview = oldestChars.length > 20 ? `${oldestChars.slice(0, 20).join("")}…` : oldest;
+      const preview = oldestChars.length > 20 ? oldestChars.slice(0, 20).join("") + "…" : oldest;
       const ok = window.confirm(
-        `お気に入りは最大${MAX_FAVORITES}件です。いちばん古いお気に入り「${preview}」が削除されます。追加しますか？`
+        label + "のお気に入りは最大" + MAX_FAVORITES + "件です。いちばん古い" + label + "のお気に入り「" + preview + "」が削除されます。追加しますか？"
       );
       if (!ok) return;
     }
+    const tempId = "tmp_" + Date.now();
     setPromptFavorites(prev => {
-      if (prev.some(f => f.prompt === trimmed)) return prev;
-      const tempId = `tmp_${Date.now()}`;
-      getAuthToken().then(token => {
-        const headers: Record<string, string> = { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) };
-        fetch("/api/favorites", { method: "POST", headers, body: JSON.stringify({ prompt: trimmed }) })
-          .then(r => r.json())
-          .then(data => {
-            if (data.id) {
-              setPromptFavorites(p => p.map(f => f.id === tempId ? { id: data.id, prompt: trimmed } : f));
-            }
-          })
-          .catch(() => {});
-      }).catch(() => {});
-      return [{ id: tempId, prompt: trimmed }, ...prev].slice(0, MAX_FAVORITES);
+      if (prev.some(f => f.kind === kind && f.prompt.trim() === trimmed)) return prev;
+      const same = prev.filter(f => f.kind === kind);
+      const dropId = same.length >= MAX_FAVORITES ? same[same.length - 1]?.id : undefined;
+      return [{ id: tempId, prompt: trimmed, kind }, ...prev.filter(f => f.id !== dropId)];
     });
-  }, [getAuthToken, promptFavorites]);
-  const removeFavorite = useCallback(async (index: number) => {
-    let itemId: string | undefined;
-    setPromptFavorites(prev => {
-      itemId = prev[index]?.id;
-      return prev.filter((_, i) => i !== index);
-    });
-    if (!itemId) return;
     try {
-      const token = await getAuthToken();
-      const headers: Record<string, string> = { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) };
-      await fetch("/api/favorites", { method: "DELETE", headers, body: JSON.stringify({ id: itemId }) });
+      const res = await fetch("/api/favorites", { method: "POST", headers: await favoritesHeaders(true), body: JSON.stringify({ prompt: trimmed, kind }) });
+      const data = await res.json();
+      if (data.id) setPromptFavorites(p => p.map(f => f.id === tempId ? { ...f, id: data.id } : f));
+      else void loadFavorites();
     } catch { /* ignore */ }
-  }, [getAuthToken]);
+  }, [favoritesHeaders, loadFavorites, promptFavorites]);
+  const removeFavorite = useCallback(async (id: string) => {
+    setPromptFavorites(prev => prev.filter(f => f.id !== id));
+    if (id.startsWith("tmp_")) return;
+    try {
+      await fetch("/api/favorites", { method: "DELETE", headers: await favoritesHeaders(true), body: JSON.stringify({ id }) });
+    } catch { /* ignore */ }
+  }, [favoritesHeaders]);
+  // 画像⇄動画の振り分けを直す（過去に保存した分で種類が違っていたとき用）
+  const moveFavorite = useCallback(async (id: string, kind: FavoriteKind) => {
+    if (id.startsWith("tmp_")) return;
+    try {
+      const res = await fetch("/api/favorites", { method: "PATCH", headers: await favoritesHeaders(true), body: JSON.stringify({ id, kind }) });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        window.alert(data.error ?? "移動に失敗しました");
+        return;
+      }
+    } catch { /* ignore */ }
+    void loadFavorites();
+  }, [favoritesHeaders, loadFavorites]);
+
+  // 動画設定のお気に入り（Wan-3.0）
+  const saveVideoPreset = useCallback(async (name: string, settings: VideoPresetSettings, prompt: string | undefined) => {
+    const tempId = "tmp_" + Date.now();
+    setVideoPresets(prev => [{ id: tempId, name, settings, ...(prompt ? { prompt } : {}) }, ...prev].slice(0, MAX_VIDEO_PRESETS));
+    try {
+      const res = await fetch("/api/favorites", { method: "POST", headers: await favoritesHeaders(true), body: JSON.stringify({ preset: { name, settings, ...(prompt ? { prompt } : {}) } }) });
+      const data = await res.json();
+      if (data.id) setVideoPresets(p => p.map(x => x.id === tempId ? { ...x, id: data.id } : x));
+      else void loadFavorites();
+    } catch { /* ignore */ }
+  }, [favoritesHeaders, loadFavorites]);
+  const renameVideoPreset = useCallback(async (id: string, name: string) => {
+    setVideoPresets(prev => prev.map(x => x.id === id ? { ...x, name } : x));
+    if (id.startsWith("tmp_")) return;
+    try {
+      const res = await fetch("/api/favorites", { method: "PATCH", headers: await favoritesHeaders(true), body: JSON.stringify({ id, name }) });
+      const data = await res.json();
+      if (data.id) setVideoPresets(p => p.map(x => x.id === id ? { ...x, id: data.id } : x));
+      else void loadFavorites();
+    } catch { /* ignore */ }
+  }, [favoritesHeaders, loadFavorites]);
+  const deleteVideoPreset = useCallback(async (id: string) => {
+    setVideoPresets(prev => prev.filter(x => x.id !== id));
+    if (id.startsWith("tmp_")) return;
+    try {
+      await fetch("/api/favorites", { method: "DELETE", headers: await favoritesHeaders(true), body: JSON.stringify({ id }) });
+    } catch { /* ignore */ }
+  }, [favoritesHeaders]);
+  const applyVideoPreset = useCallback((preset: VideoPreset) => {
+    const st = preset.settings;
+    setVideoResolution(["480p", "720p", "1080p"].includes(st.resolution) ? st.resolution : "480p");
+    setVideoDuration(Math.min(WAN_MAX_DURATION, Math.max(WAN_MIN_DURATION, Math.round(st.duration))));
+    setVideoAudioEnabled(st.audio);
+    setVideoPromptExpansion(st.promptExpansion);
+    setVideoSeedFixed(st.seedFixed && st.seed !== "");
+    if (st.seedFixed && st.seed !== "") setVideoSeedText(st.seed);
+    setVideoImageMode(st.imageMode === "start" ? "start" : "reference");
+    if (preset.prompt) setVideoPrompt(preset.prompt);
+  }, []);
 
   const handleLogout = useCallback(async (message?: string) => {
     const supabase = createClient();
@@ -2483,12 +2545,14 @@ export default function Home() {
                 <FavoritesPanel
                   currentPrompt={analyzePromptJa || analyzePrompt}
                   panelId="analyze"
+                  kind="image"
                   favorites={promptFavorites}
                   openFor={favoritesOpenFor}
                   onToggle={id => setFavoritesOpenFor(prev => prev === id ? null : id)}
                   onClose={() => setFavoritesOpenFor(null)}
                   onAdd={addFavorite}
                   onRemove={removeFavorite}
+                  onMove={moveFavorite}
                   onSelect={p => setAnalyzePromptJa(p)}
                 />
                 {analyzeStatus && (
@@ -2723,7 +2787,7 @@ export default function Home() {
                               style={{ ...smallButtonStyle, fontSize: 10, padding: "2px 8px" }}
                             />
                             <button
-                              onClick={() => void addFavorite(displayPrompt)}
+                              onClick={() => void addFavorite(stripHistoryModeLabel(displayPrompt), isVideo ? "video" : "image")}
                               style={{ ...smallButtonStyle, fontSize: 10, padding: "2px 8px", background: "#9b8c5a", color: "#fff", border: "1px solid #9b8c5a" }}
                             >
                               ★ お気に入り
@@ -3818,12 +3882,14 @@ export default function Home() {
                   <FavoritesPanel
                     currentPrompt={editPrompt}
                     panelId="edit"
+                    kind="image"
                     favorites={promptFavorites}
                     openFor={favoritesOpenFor}
                     onToggle={id => setFavoritesOpenFor(prev => prev === id ? null : id)}
                   onClose={() => setFavoritesOpenFor(null)}
                     onAdd={addFavorite}
                     onRemove={removeFavorite}
+                    onMove={moveFavorite}
                     onSelect={p => setEditPrompt(p)}
                   />
                   <BlockedKeywordWarning prompt={editPrompt} keywords={blockedKeywords} />
@@ -4399,16 +4465,42 @@ export default function Home() {
                   <FavoritesPanel
                     currentPrompt={videoPrompt}
                     panelId="video"
+                    kind="video"
                     favorites={promptFavorites}
                     openFor={favoritesOpenFor}
                     onToggle={id => setFavoritesOpenFor(prev => prev === id ? null : id)}
                   onClose={() => setFavoritesOpenFor(null)}
                     onAdd={addFavorite}
                     onRemove={removeFavorite}
+                    onMove={moveFavorite}
                     onSelect={p => setVideoPrompt(p)}
                   />
                   <BlockedKeywordWarning prompt={videoPrompt} keywords={blockedKeywords} />
                 </div>
+
+                {videoModel === "siray_wan30" && (
+                  <div style={panelStyle}>
+                    <div style={sectionLabelStyle}>動画設定のお気に入り</div>
+                    <VideoPresetPanel
+                      presets={videoPresets}
+                      currentSettings={{
+                        resolution: videoResolution,
+                        duration: videoDuration,
+                        audio: videoAudioEnabled,
+                        promptExpansion: videoPromptExpansion,
+                        seedFixed: videoSeedFixed && videoSeedText.trim() !== "",
+                        seed: videoSeedFixed ? videoSeedText.trim() : "",
+                        imageMode: videoImageMode,
+                      }}
+                      currentPrompt={videoPrompt}
+                      disabled={videoLoading}
+                      onSave={saveVideoPreset}
+                      onApply={applyVideoPreset}
+                      onRename={renameVideoPreset}
+                      onDelete={deleteVideoPreset}
+                    />
+                  </div>
+                )}
 
                 <div style={panelStyle}>
                   <div style={sectionLabelStyle}>尺{videoModel === "siray_wan30" ? "（" + WAN_MIN_DURATION + "〜" + WAN_MAX_DURATION + "秒・1秒刻み）" : ""}</div>
@@ -4979,25 +5071,31 @@ function FavoritePromptText({ text }: { text: string }) {
 }
 
 function FavoritesPanel({
-  currentPrompt, panelId, favorites, openFor, onToggle, onClose, onAdd, onRemove, onSelect,
+  currentPrompt, panelId, kind, favorites: allFavorites, openFor, onToggle, onClose, onAdd, onRemove, onMove, onSelect,
 }: {
   currentPrompt: string;
   panelId: string;
-  favorites: { id: string; prompt: string }[];
+  /** このタブで扱うお気に入りの種類（画像タブ=image、動画タブ=video） */
+  kind: FavoriteKind;
+  favorites: { id: string; prompt: string; kind: FavoriteKind }[];
   openFor: string | null;
   onToggle: (id: string) => void;
   onClose: () => void;
-  onAdd: (p: string) => void | Promise<void>;
-  onRemove: (i: number) => void | Promise<void>;
+  onAdd: (p: string, kind: FavoriteKind) => void | Promise<void>;
+  onRemove: (id: string) => void | Promise<void>;
+  onMove: (id: string, kind: FavoriteKind) => void | Promise<void>;
   onSelect: (p: string) => void;
 }) {
   const isOpen = openFor === panelId;
+  const favorites = allFavorites.filter(f => f.kind === kind);
+  const kindLabel = kind === "video" ? "動画" : "画像";
+  const otherKind: FavoriteKind = kind === "video" ? "image" : "video";
   return (
     <div style={{ marginTop: 6, display: "flex", flexDirection: "column", gap: 6, minWidth: 0, maxWidth: "100%" }}>
       <div style={{ display: "flex", gap: 6 }}>
         <button
           type="button"
-          onClick={() => void onAdd(currentPrompt)}
+          onClick={() => void onAdd(currentPrompt, kind)}
           disabled={!currentPrompt.trim()}
           style={{
             fontSize: 11, padding: "3px 10px", borderRadius: 6, cursor: currentPrompt.trim() ? "pointer" : "not-allowed",
@@ -5005,7 +5103,7 @@ function FavoritesPanel({
             opacity: currentPrompt.trim() ? 1 : 0.5,
           }}
         >
-          ★ お気に入りに追加
+          ★ {kindLabel}お気に入りに追加
         </button>
         {favorites.length > 0 && (
           <button
@@ -5016,7 +5114,7 @@ function FavoritesPanel({
               border: "1px solid rgba(155,140,90,0.5)", background: isOpen ? "rgba(155,140,90,0.2)" : "rgba(155,140,90,0.08)", color: "#7a6a40",
             }}
           >
-            お気に入り {isOpen ? "▲" : "▼"} ({favorites.length}/{MAX_FAVORITES})
+            {kindLabel}お気に入り {isOpen ? "▲" : "▼"} ({favorites.length}/{MAX_FAVORITES})
           </button>
         )}
       </div>
@@ -5039,10 +5137,18 @@ function FavoritesPanel({
               </button>
               <button
                 type="button"
-                onClick={() => void onRemove(i)}
+                onClick={() => void onRemove(fav.id)}
                 style={{ fontSize: 10, padding: "2px 6px", borderRadius: 4, cursor: "pointer", border: "1px solid #ccc", background: "transparent", color: "#888", flexShrink: 0 }}
               >
                 ×
+              </button>
+              <button
+                type="button"
+                onClick={() => void onMove(fav.id, otherKind)}
+                title={(otherKind === "video" ? "動画" : "画像") + "のお気に入りへ移動"}
+                style={{ fontSize: 10, padding: "2px 6px", borderRadius: 4, cursor: "pointer", border: "1px solid #ccc", background: "transparent", color: "#888", flexShrink: 0 }}
+              >
+                →{otherKind === "video" ? "動画" : "画像"}
               </button>
               <FavoritePromptText text={fav.prompt} />
             </div>
