@@ -19,6 +19,7 @@ import StepGenerationFlow from "@/components/StepGenerationFlow";
 import AspectRatioSelect from "@/components/AspectRatioSelect";
 import { VideoRefPanel, type RefVideoItem } from "@/components/VideoRefPanel";
 import { uploadRefFile } from "@/lib/video-ref-client";
+import { VideoFrameModePanel, type VideoImageMode } from "@/components/VideoFrameModePanel";
 import { MAX_REF_IMAGES, MAX_REF_VIDEOS, WAN_MIN_DURATION, WAN_MAX_DURATION } from "@/lib/video-ref";
 import { formatVideoHistoryParams, type VideoHistoryParams } from "@/lib/video-history-settings";
 import type { EditAspectRatio } from "@/lib/edit-aspect-ratio";
@@ -300,6 +301,10 @@ export default function Home() {
   const [videoExtraImages, setVideoExtraImages] = useState<File[]>([]);
   const [videoRefVideos, setVideoRefVideos] = useState<RefVideoItem[]>([]);
   const [videoRefMessage, setVideoRefMessage] = useState("");
+  // Wan-3.0 の元画像の使い方。reference（既定・ref2v）/ start（スタートフレーム・i2v）。start のときだけエンド画像を使える。
+  const [videoImageMode, setVideoImageMode] = useState<VideoImageMode>("reference");
+  const [videoEndImage, setVideoEndImage] = useState<File | null>(null);
+  const [videoFrameMessage, setVideoFrameMessage] = useState("");
   // Wan-3.0 の音声あり（audio_enable）。既定はオン。
   const [videoAudioEnabled, setVideoAudioEnabled] = useState(true);
   // Wan-3.0 のプロンプト自動拡張（prompt_expansion_enable）。既定はオフ。
@@ -982,11 +987,18 @@ export default function Home() {
       setVideoSeedFixed(false);
     }
     if (model !== "grok_v15") setVideoStitchMode(false);
+    // スタートフレーム／エンドの設定も戻す（画像そのものは生成後に削除されるので選び直し）
+    const wasStart = model === "siray_wan30" && p.image_mode === "start";
+    setVideoImageMode(wasStart ? "start" : "reference");
+    setVideoEndImage(null);
+    setVideoFrameMessage("");
     const usedRefs = (p.ref_image_count ?? 0) > 1 || (p.ref_video_count ?? 0) > 0;
     setTab("video");
     setVideoStatus(
       "設定を読み込みました。内容を確認して「動画を生成する」を押してください。" +
-      (model === "siray_wan30" && usedRefs ? " 参照画像・動画は再アップロードしてね。" : " 元画像は選び直してね。")
+      (wasStart
+        ? " スタートフレームの画像" + (p.has_end_frame ? "とエンド画像" : "") + "は選び直してね。"
+        : model === "siray_wan30" && usedRefs ? " 参照画像・動画は再アップロードしてね。" : " 元画像は選び直してね。")
     );
   }, []);
 
@@ -1429,9 +1441,12 @@ export default function Home() {
       try {
         const token = await getAuthToken();
         // 参照画像（1枚目 = メイン）と参照動画は、本文サイズ制限を避けてブラウザから直接ストレージへアップロードする
-        const imageFiles = [videoFile, ...videoExtraImages].slice(0, MAX_REF_IMAGES);
-        const videoItems = videoRefVideos.slice(0, MAX_REF_VIDEOS);
-        const totalFiles = imageFiles.length + videoItems.length;
+        // スタートフレーム（i2v）のときは元画像 1 枚 + 任意のエンド画像だけ。参照画像の追加・参照動画は送らない。
+        const startFrame = videoModel === "siray_wan30" && videoImageMode === "start";
+        const imageFiles = startFrame ? [videoFile] : [videoFile, ...videoExtraImages].slice(0, MAX_REF_IMAGES);
+        const videoItems = startFrame ? [] : videoRefVideos.slice(0, MAX_REF_VIDEOS);
+        const endFile = startFrame ? videoEndImage : null;
+        const totalFiles = imageFiles.length + videoItems.length + (endFile ? 1 : 0);
         let uploaded = 0;
         const track = async (file: File, kind: "image" | "video") => {
           const u = await uploadRefFile(file, kind, token);
@@ -1442,6 +1457,7 @@ export default function Home() {
         setVideoStatus("参照ファイルをアップロード中... (0/" + totalFiles + ")");
         const imageUrls = await Promise.all(imageFiles.map(f => track(f, "image")));
         const videoUrls = await Promise.all(videoItems.map(v => track(v.file, "video")));
+        const endImageUrl = endFile ? await track(endFile, "image") : null;
         setVideoStatus(label + " で生成中... (最大5分かかる場合があります)");
         const formData = new FormData();
         formData.append("prompt", videoPrompt);
@@ -1454,6 +1470,8 @@ export default function Home() {
         formData.append("imageUrls", JSON.stringify(imageUrls));
         formData.append("videoUrls", JSON.stringify(videoUrls));
         formData.append("videoDurations", JSON.stringify(videoItems.map(v => Math.round(v.duration * 100) / 100)));
+        formData.append("imageMode", startFrame ? "start" : "reference");
+        if (endImageUrl) formData.append("endImageUrl", endImageUrl);
         const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
         const res = await fetch(endpoint, { method: "POST", headers, body: formData });
         const data = await parseJsonResponse(res);
@@ -1507,7 +1525,7 @@ export default function Home() {
       setVideoStatus(error instanceof Error ? error.message : "エラーが発生しました");
       setVideoLoading(false);
     }
-  }, [videoDuration, videoFile, videoExtraImages, videoRefVideos, videoAudioEnabled, videoPromptExpansion, videoSeedFixed, videoSeedText, videoModel, videoPrompt, videoResolution, videoStitchMode, getAuthToken, loadHistory]);
+  }, [videoDuration, videoFile, videoExtraImages, videoRefVideos, videoImageMode, videoEndImage, videoAudioEnabled, videoPromptExpansion, videoSeedFixed, videoSeedText, videoModel, videoPrompt, videoResolution, videoStitchMode, getAuthToken, loadHistory]);
 
   useEffect(() => {
     const onExpired = () => setSessionExpired(true);
@@ -1790,6 +1808,8 @@ export default function Home() {
 
   // 参照動画の合計秒数（課金は合計 5 秒までで、価格計算側で頭打ちにする）
   const videoRefVideoSec = videoRefVideos.reduce((sum, v) => sum + v.duration, 0);
+  // Wan-3.0 で元画像をスタートフレームにしているか（i2v。参照動画・追加の参照画像は使わない）
+  const videoStartFrame = videoModel === "siray_wan30" && videoImageMode === "start";
 
   // スマホ用：画面下に固定する実行ボタン（既存ボタンと同じ処理・同じ条件）
   const mobileCta: { label: string; credits: number | null; disabled: boolean; onClick: () => void } | null = (() => {
@@ -1804,7 +1824,7 @@ export default function Home() {
       case "video":
         return {
           label: videoLoading ? "生成中..." : "動画を生成する",
-          credits: videoTabCredits(videoModel, videoDuration, videoResolution, videoModel === "siray_wan30" ? videoRefVideoSec : 0),
+          credits: videoTabCredits(videoModel, videoDuration, videoResolution, videoModel === "siray_wan30" && !videoStartFrame ? videoRefVideoSec : 0, videoStartFrame),
           disabled: !videoFile || videoLoading,
           onClick: () => void submitVideo(),
         };
@@ -4223,6 +4243,18 @@ export default function Home() {
                 )}
 
                 {videoModel === "siray_wan30" && (
+                  <VideoFrameModePanel
+                    mode={videoImageMode}
+                    onModeChange={setVideoImageMode}
+                    endImage={videoEndImage}
+                    onEndImageChange={setVideoEndImage}
+                    message={videoFrameMessage}
+                    onMessage={setVideoFrameMessage}
+                    disabled={videoLoading}
+                  />
+                )}
+
+                {videoModel === "siray_wan30" && !videoStartFrame && (
                   <VideoRefPanel
                     mainImage={videoFile}
                     extraImages={videoExtraImages}
@@ -4354,7 +4386,9 @@ export default function Home() {
                         ? "xAI Grok Imagine v1.5 — 高品質・30秒ステッチ対応"
                         : videoModel === "seedance"
                           ? "ByteDance Seedance 2.0 Fast — 音声付き生成"
-                          : "Siray Wan-3.0 ref2v — 参照画像（最大10枚）・参照動画（最大5本）から動画生成 · 2〜30秒 · 480p/720p/1080p対応"}
+                          : videoStartFrame
+                            ? "Siray Wan-3.0 i2v — 元画像をスタートフレームにして動画生成（エンド画像は任意） · 2〜30秒 · 480p/720p/1080p対応"
+                            : "Siray Wan-3.0 ref2v — 参照画像（最大10枚）・参照動画（最大5本）から動画生成 · 2〜30秒 · 480p/720p/1080p対応"}
                   </div>
                 </div>
 
@@ -4602,7 +4636,7 @@ export default function Home() {
                     {videoLoading ? "生成中..." : "動画を生成する"}
                   </button>
                   <div style={{ marginTop: 8, fontSize: 11, color: "#6a6258", textAlign: "center" }}>
-                    推定コスト: {videoTabCredits(videoModel, videoDuration, videoResolution, videoModel === "siray_wan30" ? videoRefVideoSec : 0)}クレジット{videoModel === "siray_wan30" && videoRefVideos.length > 0 ? "（参照動画の秒数を含む）" : ""}
+                    推定コスト: {videoTabCredits(videoModel, videoDuration, videoResolution, videoModel === "siray_wan30" && !videoStartFrame ? videoRefVideoSec : 0, videoStartFrame)}クレジット{videoModel === "siray_wan30" && !videoStartFrame && videoRefVideos.length > 0 ? "（参照動画の秒数を含む）" : ""}
                   </div>
                 </div>
               </div>

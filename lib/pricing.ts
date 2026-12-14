@@ -83,9 +83,20 @@ const VIDEO_TAB_COST_MODEL: Record<string, string> = {
   siray_wan30: MODEL_IDS.sirayWan30Ref2V,
 };
 
-/** inputVideoSec: 参照動画の合計秒数（Wan-3.0 のみ。課金は合計 5 秒まで）。 */
-export function videoTabCredits(modelKey: string, duration: number, resolution: string, inputVideoSec = 0): number {
+/**
+ * inputVideoSec: 参照動画の合計秒数（Wan-3.0 のみ。課金は合計 5 秒まで）。
+ * startFrame: Wan-3.0 で画像を「スタートフレーム」にするとき true（i2v モデル。参照動画は使えず、出力秒数だけの課金）。
+ */
+export function videoTabCredits(modelKey: string, duration: number, resolution: string, inputVideoSec = 0, startFrame = false): number {
   if (FAL_VIDEO_COST_MODEL[modelKey]) return falVideoCredits(modelKey, duration, resolution);
+  if (modelKey === "siray_wan30" && startFrame) {
+    return creditsForGeneration({
+      model_id: MODEL_IDS.sirayWan30I2V,
+      duration_sec: duration,
+      resolution,
+      input_images: 1,
+    });
+  }
   return creditsForGeneration({
     model_id: VIDEO_TAB_COST_MODEL[modelKey] ?? modelKey,
     duration_sec: duration,

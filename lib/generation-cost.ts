@@ -66,6 +66,8 @@ export const MODEL_IDS = {
   seedance20FastI2V: "bytedance/seedance-2.0/fast/image-to-video",
   /** Siray（siray.ai）経由の Wan 3.0 ref2v Spicy（参照画像 → 動画） */
   sirayWan30Ref2V: "alibaba/wan-3.0-ref2v-spicy",
+  /** Siray（siray.ai）経由の Wan 3.0 i2v Spicy（スタートフレーム画像 → 動画。エンドフレーム任意） */
+  sirayWan30I2V: "alibaba/wan-3.0-i2v-spicy",
   atlasWan22TurboSpicyI2V: "atlascloud/wan-2.2-turbo-spicy/image-to-video",
   atlasWan26SpicyI2V: "atlascloud/wan-2.6-spicy/image-to-video",
   atlasWan26FlashI2V: "alibaba/wan-2.6/image-to-video-flash",
@@ -94,6 +96,7 @@ const LABELS: Record<string, string> = {
   [MODEL_IDS.grokImagineVideoV15]: "Grok v1.5 動画 (fal)",
   [MODEL_IDS.seedance20FastI2V]: "Seedance 2.0 fast 動画 (fal)",
   [MODEL_IDS.sirayWan30Ref2V]: "Wan-3.0 ref2v 動画 (Siray)",
+  [MODEL_IDS.sirayWan30I2V]: "Wan-3.0 i2v（スタートフレーム）動画 (Siray)",
   [MODEL_IDS.atlasWan22TurboSpicyI2V]: "旧・Wan-2.2 Turbo 動画 (Atlas Cloud)",
   [MODEL_IDS.atlasWan26SpicyI2V]: "旧・Wan-2.6 動画 (Atlas Cloud)",
   [MODEL_IDS.atlasWan26FlashI2V]: "旧・Wan-2.6 Flash 動画 (Atlas Cloud)",
@@ -190,6 +193,15 @@ export function computeGenerationCost(info: GenerationCostInfo): CostResult {
       const rate = resolution === "1080p" ? 0.18 : resolution === "720p" ? 0.09 : 0.045;
       const inSec = wanBillableInputVideoSec(info.input_video_sec);
       return { usd: round6(rate * (d + inSec)), estimated: true, label, note: "公式料金表の併記価格のうち低い方で推定（入力動画秒を含む）" };
+    }
+    // Siray Wan 3.0 i2v Spicy: 出力秒数だけの課金。秒単価は ref2v と同じ 480p $0.045 / 720p $0.09 / 1080p $0.18。
+    // 出典: https://siray.ai/pricing （"This model is billed by the output video duration in seconds."）
+    // 入力画像（スタート／エンド）・音声・プロンプト拡張による加算はない。ref2v と同じく定価と併記の低い方を採用。
+    case MODEL_IDS.sirayWan30I2V: {
+      const d = Number(info.duration_sec ?? 0);
+      if (!d) return { usd: null, estimated: false, label, note: "秒数不明" };
+      const rate = resolution === "1080p" ? 0.18 : resolution === "720p" ? 0.09 : 0.045;
+      return { usd: round6(rate * d), estimated: true, label, note: "公式料金表の併記価格のうち低い方で推定（出力秒数のみ課金）" };
     }
     // SpicyAPI（旧）: 1k $0.036 / 1.5k $0.04 / 2k $0.072 per 枚
     case MODEL_IDS.spicySeedreamEdit: {

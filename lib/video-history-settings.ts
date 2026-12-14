@@ -17,6 +17,10 @@ export type VideoHistoryParams = {
   ref_image_count?: number;
   ref_video_count?: number;
   ref_video_sec?: number;
+  /** Wan-3.0 で元画像をどう使ったか。"start" = スタートフレーム（i2v）、未指定 = リファレンス（ref2v） */
+  image_mode?: "reference" | "start";
+  /** スタートフレームのとき、エンドフレーム画像も使ったか */
+  has_end_frame?: boolean;
 };
 
 const MODEL_KEYS: VideoHistoryModel[] = ["grok", "grok_v15", "seedance", "siray_wan30"];
@@ -30,7 +34,7 @@ export const VIDEO_HISTORY_MODEL_LABEL: Record<VideoHistoryModel, string> = {
 
 function modelFromModelId(modelId: unknown): VideoHistoryModel | undefined {
   if (typeof modelId !== "string") return undefined;
-  if (modelId === "alibaba/wan-3.0-ref2v-spicy") return "siray_wan30";
+  if (modelId === "alibaba/wan-3.0-ref2v-spicy" || modelId === "alibaba/wan-3.0-i2v-spicy") return "siray_wan30";
   if (modelId === "xai/grok-imagine-video/image-to-video") return "grok";
   if (modelId === "xai/grok-imagine-video/v1.5/image-to-video") return "grok_v15";
   if (modelId === "bytedance/seedance-2.0/fast/image-to-video") return "seedance";
@@ -57,6 +61,8 @@ export function readVideoHistoryParams(settings: unknown): VideoHistoryParams | 
     if (typeof raw.aspect_ratio === "string") out.aspect_ratio = raw.aspect_ratio;
     if (typeof raw.audio_enable === "boolean") out.audio_enable = raw.audio_enable;
     if (typeof raw.prompt_expansion_enable === "boolean") out.prompt_expansion_enable = raw.prompt_expansion_enable;
+    if (raw.image_mode === "start" || raw.image_mode === "reference") out.image_mode = raw.image_mode;
+    if (typeof raw.has_end_frame === "boolean") out.has_end_frame = raw.has_end_frame;
     for (const k of ["duration", "seed", "ref_image_count", "ref_video_count", "ref_video_sec"] as const) {
       const n = num(raw[k]);
       if (n !== undefined) out[k] = n;
@@ -65,6 +71,7 @@ export function readVideoHistoryParams(settings: unknown): VideoHistoryParams | 
 
   // 古い履歴: 料金計算用に保存していた情報から補う
   if (!out.model) out.model = modelFromModelId(s.model_id);
+  if (out.image_mode === undefined && s.model_id === "alibaba/wan-3.0-i2v-spicy") out.image_mode = "start";
   const detail = s.cost_detail && typeof s.cost_detail === "object" ? (s.cost_detail as Record<string, unknown>) : null;
   if (detail) {
     if (out.duration === undefined) out.duration = num(detail.duration_sec);
@@ -87,7 +94,9 @@ export function formatVideoHistoryParams(p: VideoHistoryParams): string {
   if (p.audio_enable !== undefined) parts.push(p.audio_enable ? "音声あり" : "音声なし");
   if (p.prompt_expansion_enable !== undefined) parts.push(p.prompt_expansion_enable ? "拡張オン" : "拡張オフ");
   if (p.seed !== undefined) parts.push("シード" + p.seed);
-  if (p.model === "siray_wan30" || p.ref_video_count !== undefined) {
+  if (p.image_mode === "start") {
+    parts.push(p.has_end_frame ? "スタート＋エンドフレーム" : "スタートフレーム");
+  } else if (p.model === "siray_wan30" || p.ref_video_count !== undefined) {
     const refs: string[] = [];
     if (p.ref_image_count !== undefined) refs.push("画像" + p.ref_image_count);
     if (p.ref_video_count !== undefined) refs.push("動画" + p.ref_video_count);
