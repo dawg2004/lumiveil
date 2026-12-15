@@ -2,9 +2,14 @@
 // （API ルートの本文 約 4.5MB 制限を避けるため。署名付き URL は /api/siray-video/upload-url が発行する）
 import { createClient } from "@/lib/supabase";
 import { prepareImageForUpload } from "@/lib/prepare-upload-image";
-import { MAX_REF_IMAGE_BYTES, REF_BUCKET, refExtension, validateRefFile, type RefKind } from "@/lib/video-ref";
+import { MAX_REF_IMAGE_BYTES, REF_BUCKET, refAudioContentType, refAudioExtension, refExtension, validateRefFile, type RefKind } from "@/lib/video-ref";
 
 function guessContentType(file: File, kind: RefKind): string {
+  // 音声は MIME の表記ゆれ（audio/x-wav など）があるので、標準の audio/mpeg / audio/wav にそろえて保存する
+  if (kind === "audio") {
+    const ext = refAudioExtension(file);
+    if (ext) return refAudioContentType(ext);
+  }
   if (file.type && refExtension(kind, file.type)) return file.type;
   const name = file.name.toLowerCase();
   if (kind === "video") return name.endsWith(".mov") ? "video/quicktime" : "video/mp4";

@@ -25,10 +25,10 @@ import {
 } from "@/lib/background-prompts";
 import StepGenerationFlow from "@/components/StepGenerationFlow";
 import AspectRatioSelect from "@/components/AspectRatioSelect";
-import { VideoRefPanel, type RefVideoItem } from "@/components/VideoRefPanel";
+import { VideoRefPanel, type RefVideoItem, type RefAudioItem } from "@/components/VideoRefPanel";
 import { uploadRefFile } from "@/lib/video-ref-client";
 import { VideoFrameModePanel, type VideoImageMode } from "@/components/VideoFrameModePanel";
-import { MAX_REF_IMAGES, MAX_REF_VIDEOS, WAN_MIN_DURATION, WAN_MAX_DURATION } from "@/lib/video-ref";
+import { MAX_REF_IMAGES, MAX_REF_VIDEOS, MAX_REF_AUDIOS, WAN_MIN_DURATION, WAN_MAX_DURATION } from "@/lib/video-ref";
 import { formatVideoHistoryParams, type VideoHistoryParams } from "@/lib/video-history-settings";
 import type { EditAspectRatio } from "@/lib/edit-aspect-ratio";
 import { CopyPromptButton, ExpandableHistoryPrompt, stripHistoryModeLabel } from "@/components/ExpandableHistoryPrompt";
@@ -310,6 +310,8 @@ export default function Home() {
   const [videoExtraImages, setVideoExtraImages] = useState<File[]>([]);
   const [videoRefVideos, setVideoRefVideos] = useState<RefVideoItem[]>([]);
   const [videoRefMessage, setVideoRefMessage] = useState("");
+  // Wan-3.0（リファレンスのときだけ）の参照音声（MP3 / WAV・最大5つ）
+  const [videoRefAudios, setVideoRefAudios] = useState<RefAudioItem[]>([]);
   // Wan-3.0 の元画像の使い方。reference（既定・ref2v）/ start（スタートフレーム・i2v）。start のときだけエンド画像を使える。
   const [videoImageMode, setVideoImageMode] = useState<VideoImageMode>("reference");
   const [videoEndImage, setVideoEndImage] = useState<File | null>(null);
@@ -1055,13 +1057,14 @@ export default function Home() {
     setVideoImageMode(wasStart ? "start" : "reference");
     setVideoEndImage(null);
     setVideoFrameMessage("");
-    const usedRefs = (p.ref_image_count ?? 0) > 1 || (p.ref_video_count ?? 0) > 0;
+    const usedRefs = (p.ref_image_count ?? 0) > 1 || (p.ref_video_count ?? 0) > 0 || (p.ref_audio_count ?? 0) > 0;
+    const usedAudio = (p.ref_audio_count ?? 0) > 0;
     setTab("video");
     setVideoStatus(
       "設定を読み込みました。内容を確認して「動画を生成する」を押してください。" +
       (wasStart
         ? " スタートフレームの画像" + (p.has_end_frame ? "とエンド画像" : "") + "は選び直してね。"
-        : model === "siray_wan30" && usedRefs ? " 参照画像・動画は再アップロードしてね。" : " 元画像は選び直してね。")
+        : model === "siray_wan30" && usedRefs ? " 参照画像・動画" + (usedAudio ? "・音声" : "") + "は再アップロードしてね。" : " 元画像は選び直してね。")
     );
   }, []);
 
@@ -1508,10 +1511,11 @@ export default function Home() {
         const startFrame = videoModel === "siray_wan30" && videoImageMode === "start";
         const imageFiles = startFrame ? [videoFile] : [videoFile, ...videoExtraImages].slice(0, MAX_REF_IMAGES);
         const videoItems = startFrame ? [] : videoRefVideos.slice(0, MAX_REF_VIDEOS);
+        const audioItems = startFrame ? [] : videoRefAudios.slice(0, MAX_REF_AUDIOS);
         const endFile = startFrame ? videoEndImage : null;
-        const totalFiles = imageFiles.length + videoItems.length + (endFile ? 1 : 0);
+        const totalFiles = imageFiles.length + videoItems.length + audioItems.length + (endFile ? 1 : 0);
         let uploaded = 0;
-        const track = async (file: File, kind: "image" | "video") => {
+        const track = async (file: File, kind: "image" | "video" | "audio") => {
           const u = await uploadRefFile(file, kind, token);
           uploaded += 1;
           setVideoStatus("参照ファイルをアップロード中... (" + uploaded + "/" + totalFiles + ")");
@@ -1520,6 +1524,7 @@ export default function Home() {
         setVideoStatus("参照ファイルをアップロード中... (0/" + totalFiles + ")");
         const imageUrls = await Promise.all(imageFiles.map(f => track(f, "image")));
         const videoUrls = await Promise.all(videoItems.map(v => track(v.file, "video")));
+        const audioUrls = await Promise.all(audioItems.map(a => track(a.file, "audio")));
         const endImageUrl = endFile ? await track(endFile, "image") : null;
         setVideoStatus(label + " で生成中... (最大5分かかる場合があります)");
         const formData = new FormData();
@@ -1533,6 +1538,7 @@ export default function Home() {
         formData.append("imageUrls", JSON.stringify(imageUrls));
         formData.append("videoUrls", JSON.stringify(videoUrls));
         formData.append("videoDurations", JSON.stringify(videoItems.map(v => Math.round(v.duration * 100) / 100)));
+        formData.append("audioUrls", JSON.stringify(audioUrls));
         formData.append("imageMode", startFrame ? "start" : "reference");
         if (endImageUrl) formData.append("endImageUrl", endImageUrl);
         const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
@@ -1588,7 +1594,7 @@ export default function Home() {
       setVideoStatus(error instanceof Error ? error.message : "エラーが発生しました");
       setVideoLoading(false);
     }
-  }, [videoDuration, videoFile, videoExtraImages, videoRefVideos, videoImageMode, videoEndImage, videoAudioEnabled, videoPromptExpansion, videoSeedFixed, videoSeedText, videoModel, videoPrompt, videoResolution, videoStitchMode, getAuthToken, loadHistory]);
+  }, [videoDuration, videoFile, videoExtraImages, videoRefVideos, videoRefAudios, videoImageMode, videoEndImage, videoAudioEnabled, videoPromptExpansion, videoSeedFixed, videoSeedText, videoModel, videoPrompt, videoResolution, videoStitchMode, getAuthToken, loadHistory]);
 
   useEffect(() => {
     const onExpired = () => setSessionExpired(true);
@@ -4316,6 +4322,8 @@ export default function Home() {
                     onMessage={setVideoRefMessage}
                     onExtraImagesChange={setVideoExtraImages}
                     onRefVideosChange={setVideoRefVideos}
+                    refAudios={videoRefAudios}
+                    onRefAudiosChange={setVideoRefAudios}
                     onPromoteImage={promoteVideoExtraImage}
                   />
                 )}

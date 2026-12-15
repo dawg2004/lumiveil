@@ -76,7 +76,7 @@ export function VideoFrameModePanel({ mode, onModeChange, endImage, onEndImageCh
       </div>
       <div style={noteStyle}>
         {mode === "start"
-          ? "この画像が動画の1コマ目になり、そこから動き出します（Wan-3.0 i2v）。参照画像の追加・参照動画は使えません。"
+          ? "この画像が動画の1コマ目になり、そこから動き出します（Wan-3.0 i2v）。参照画像の追加・参照動画・参照音声は使えません。"
           : "この画像を人物・服装・背景などの参考にして、新しい動画を作ります（Wan-3.0 ref2v）。"}
       </div>
 

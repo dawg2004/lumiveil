@@ -14,6 +14,9 @@ import {
   WAN_MAX_DURATION,
   MAX_REF_IMAGES,
   MAX_REF_VIDEOS,
+  MAX_REF_AUDIOS,
+  MAX_REF_AUDIO_BYTES,
+  REF_KIND_LABEL,
   MAX_REF_VIDEO_BYTES,
   MAX_REF_IMAGE_BYTES,
   MIN_REF_VIDEO_SEC,
@@ -25,10 +28,10 @@ import {
   refStoragePath,
 } from "@/lib/video-ref";
 
-// Siray（siray.ai）の動画生成。Wan 3.0 ref2v Spicy（参照画像（最大10枚）・参照動画（最大5本） → 動画）。
+// Siray（siray.ai）の動画生成。Wan 3.0 ref2v Spicy（参照画像（最大10枚）・参照動画（最大5本）・参照音声（最大5つ） → 動画）。
 // imageMode=start のときは Wan 3.0 i2v Spicy（スタートフレーム画像 1 枚 + 任意のエンドフレーム画像 → 動画）に切り替える。
 //   i2v の入力: image（スタート）/ end_image（エンド・任意）/ prompt / duration 2〜30 / size 480p・720p・1080p /
-//   aspect_ratio（adaptive 可）/ audio_enable / prompt_expansion_enable / seed。参照画像の追加・参照動画は無い。
+//   aspect_ratio（adaptive 可）/ audio_enable / prompt_expansion_enable / seed。参照画像の追加・参照動画・参照音声は無い。
 // 参照ファイルはブラウザから Supabase Storage へ直接アップロード済み（/api/siray-video/upload-url）で、
 // このルートには公開 URL（imageUrls / videoUrls の JSON 配列）だけが届く。
 // POST https://api.siray.ai/v1/video/generations → task_id → GET /v1/video/generations/{task_id} をポーリング。
@@ -155,10 +158,11 @@ function parseJsonArray(value: FormDataEntryValue | null): unknown[] | null {
 }
 
 /** 参照ファイルを HEAD で確認する（存在・サイズ・Content-Type）。問題があれば日本語のエラーを返す。 */
-async function verifyRefFiles(imageUrls: string[], videoUrls: string[]): Promise<string | null> {
+async function verifyRefFiles(imageUrls: string[], videoUrls: string[], audioUrls: string[] = []): Promise<string | null> {
   const targets = [
     ...imageUrls.map((url) => ({ url, kind: "image" as const })),
     ...videoUrls.map((url) => ({ url, kind: "video" as const })),
+    ...audioUrls.map((url) => ({ url, kind: "audio" as const })),
   ];
   const results = await Promise.all(
     targets.map(async ({ url, kind }) => {
@@ -166,10 +170,14 @@ async function verifyRefFiles(imageUrls: string[], videoUrls: string[]): Promise
         const res = await fetch(url, { method: "HEAD" });
         if (!res.ok) return "参照ファイルが見つかりません。もう一度アップロードしてください";
         const size = Number(res.headers.get("content-length") ?? 0);
-        const max = kind === "image" ? MAX_REF_IMAGE_BYTES : MAX_REF_VIDEO_BYTES;
-        if (size > max) return (kind === "image" ? "参照画像" : "参照動画") + "が大きすぎます";
+        const max = kind === "image" ? MAX_REF_IMAGE_BYTES : kind === "video" ? MAX_REF_VIDEO_BYTES : MAX_REF_AUDIO_BYTES;
+        if (size > max) return REF_KIND_LABEL[kind] + "が大きすぎます";
         const type = res.headers.get("content-type") ?? "";
-        if (type && !refExtension(kind, type)) return "参照ファイルの形式が不正です";
+        // 音声はストレージが application/octet-stream などで返すこともあるので、その場合は URL の拡張子（mp3 / wav）で判断する
+        const generic = type === "" || type.startsWith("application/octet-stream") || type.startsWith("binary/octet-stream");
+        if (kind === "audio" ? !(generic || refExtension("audio", type)) : type && !refExtension(kind, type)) {
+          return "参照ファイルの形式が不正です";
+        }
         return null;
       } catch {
         return "参照ファイルを確認できませんでした。もう一度お試しください";
@@ -246,7 +254,8 @@ export async function POST(req: NextRequest) {
     const imageUrlsParsed = parseJsonArray(formData.get("imageUrls"));
     const videoUrlsParsed = parseJsonArray(formData.get("videoUrls"));
     const videoDurationsParsed = parseJsonArray(formData.get("videoDurations"));
-    if (!imageUrlsParsed || !videoUrlsParsed || !videoDurationsParsed) {
+    const audioUrlsParsed = parseJsonArray(formData.get("audioUrls"));
+    if (!imageUrlsParsed || !videoUrlsParsed || !videoDurationsParsed || !audioUrlsParsed) {
       return NextResponse.json({ error: "参照ファイルの指定が不正です" }, { status: 400 });
     }
     if (imageUrlsParsed.length > MAX_REF_IMAGES) {
@@ -255,7 +264,14 @@ export async function POST(req: NextRequest) {
     if (videoUrlsParsed.length > MAX_REF_VIDEOS) {
       return NextResponse.json({ error: "参照動画は最大" + MAX_REF_VIDEOS + "本までです" }, { status: 400 });
     }
-    if (!imageUrlsParsed.every((u) => isOwnRefUrl(u, prefix)) || !videoUrlsParsed.every((u) => isOwnRefUrl(u, prefix))) {
+    if (audioUrlsParsed.length > MAX_REF_AUDIOS) {
+      return NextResponse.json({ error: "参照音声は最大" + MAX_REF_AUDIOS + "つまでです" }, { status: 400 });
+    }
+    if (
+      !imageUrlsParsed.every((u) => isOwnRefUrl(u, prefix)) ||
+      !videoUrlsParsed.every((u) => isOwnRefUrl(u, prefix)) ||
+      !audioUrlsParsed.every((u) => isOwnRefUrl(u, prefix))
+    ) {
       return NextResponse.json({ error: "参照ファイルのURLが不正です。もう一度アップロードしてください" }, { status: 400 });
     }
     // 画像の使い方: reference（既定。ref2v）/ start（スタートフレーム。i2v）
@@ -272,12 +288,18 @@ export async function POST(req: NextRequest) {
     }
     const imageUrlsIn = imageUrlsParsed as string[];
     // スタートフレームは 1 枚だけ。参照動画・追加の参照画像は i2v モデルでは使えない。
-    if (startFrameMode && (imageUrlsIn.length > 1 || (videoUrlsParsed as unknown[]).length > 0)) {
-      return NextResponse.json({ error: "スタートフレームのときは、画像1枚だけを指定できます（参照動画・追加の参照画像は使えません）" }, { status: 400 });
+    if (startFrameMode && (imageUrlsIn.length > 1 || (videoUrlsParsed as unknown[]).length > 0 || audioUrlsParsed.length > 0)) {
+      return NextResponse.json({ error: "スタートフレームのときは、画像1枚だけを指定できます（参照動画・参照音声・追加の参照画像は使えません）" }, { status: 400 });
     }
     const videoUrls = videoUrlsParsed as string[];
+    // 参照音声はリファレンス（ref2v）のときだけ使う。スタートフレーム（i2v）には audios を送らない。
+    const audioUrls = startFrameMode ? [] : (audioUrlsParsed as string[]);
     // 拡張子が画像／動画の種類と合っているか
-    if (imageUrlsIn.some((u) => !/\.(jpg|png|webp)$/i.test(u)) || videoUrls.some((u) => !/\.(mp4|mov)$/i.test(u))) {
+    if (
+      imageUrlsIn.some((u) => !/\.(jpg|png|webp)$/i.test(u)) ||
+      videoUrls.some((u) => !/\.(mp4|mov)$/i.test(u)) ||
+      audioUrls.some((u) => !/\.(mp3|wav)$/i.test(u))
+    ) {
       return NextResponse.json({ error: "参照ファイルの形式が不正です" }, { status: 400 });
     }
     // 参照動画の長さ（クライアントが <video> から読み取った秒数）。範囲外は拒否。
@@ -298,7 +320,7 @@ export async function POST(req: NextRequest) {
     const imageCount = imageUrlsIn.length + (imageUrlsIn.length === 0 && hasLegacyFile ? 1 : 0);
     if (imageCount === 0) return NextResponse.json({ error: "参照画像が必要です" }, { status: 400 });
 
-    const refPaths = [...imageUrlsIn, ...(endImageUrl ? [endImageUrl] : []), ...videoUrls].map(refStoragePath).filter((p): p is string => Boolean(p));
+    const refPaths = [...imageUrlsIn, ...(endImageUrl ? [endImageUrl] : []), ...videoUrls, ...audioUrls].map(refStoragePath).filter((p): p is string => Boolean(p));
     try {
       // 実費に連動したクレジット（解像度・秒数・参照動画の秒数で変わる）。アップロード・生成の前に残高を確認する。
       const costInfo: GenerationCostInfo = {
@@ -314,7 +336,7 @@ export async function POST(req: NextRequest) {
       }
 
       // アップロード済みの参照ファイルが実在し、サイズ・種類が上限内か確認する（クライアントの申告を信用しない）
-      const checkError = await verifyRefFiles([...imageUrlsIn, ...(endImageUrl ? [endImageUrl] : [])], videoUrls);
+      const checkError = await verifyRefFiles([...imageUrlsIn, ...(endImageUrl ? [endImageUrl] : [])], videoUrls, audioUrls);
       if (checkError) return NextResponse.json({ error: checkError }, { status: 400 });
 
       let imageUrls = imageUrlsIn;
@@ -328,7 +350,7 @@ export async function POST(req: NextRequest) {
         prompt,
         ...(startFrameMode
           ? { image: imageUrls[0], ...(endImageUrl ? { end_image: endImageUrl } : {}) }
-          : { images: imageUrls, ...(videoUrls.length > 0 ? { videos: videoUrls } : {}) }),
+          : { images: imageUrls, ...(videoUrls.length > 0 ? { videos: videoUrls } : {}), ...(audioUrls.length > 0 ? { audios: audioUrls } : {}) }),
         duration,
         size: resolution,
         aspect_ratio: "adaptive",
@@ -364,6 +386,7 @@ export async function POST(req: NextRequest) {
         ref_image_count: imageCount,
         ref_video_count: videoUrls.length,
         ref_video_sec: Math.round(inputVideoSec * 100) / 100,
+        ref_audio_count: audioUrls.length,
         ...(startFrameMode ? { image_mode: "start" as const, has_end_frame: Boolean(endImageUrl) } : {}),
       };
       await saveHistory(adminClient, user.id, variant.label, prompt, url, costInfo, creditsNeeded, seed, videoParams);
