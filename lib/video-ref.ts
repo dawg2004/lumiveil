@@ -1,4 +1,4 @@
-// 動画生成（Siray Wan 3.0 ref2v）の参照画像・参照動画に関する共通の上限と検証。
+// 動画生成（Siray Wan 3.0 ref2v）の参照画像・参照動画・参照音声に関する共通の上限と検証。
 // クライアント（app/page.tsx / components/VideoRefPanel.tsx）とサーバー（app/api/siray-video/*）の両方から使う。
 // Vercel のサーバーレス関数はリクエスト本文が約 4.5MB までなので、参照ファイルは API 本体には載せず、
 // ブラウザから Supabase Storage へ署名付き URL で直接アップロードし、公開 URL だけをルートに渡す。
@@ -14,6 +14,12 @@ export const MAX_REF_VIDEO_BYTES = 50 * 1024 * 1024;
 /** 参照動画 1 本あたりの長さ（秒） */
 export const MIN_REF_VIDEO_SEC = 2;
 export const MAX_REF_VIDEO_SEC = 30;
+/** 参照音声（MP3 / WAV）の上限。ref2v の audios は最大 5 つ */
+export const MAX_REF_AUDIOS = 5;
+export const MAX_REF_AUDIO_BYTES = 15 * 1024 * 1024;
+/** 参照音声の推奨の長さ（秒）。範囲外は警告だけ（Wan 3.0 の実際の制限は不明なため止めない） */
+export const REF_AUDIO_RECOMMENDED_MIN_SEC = 2;
+export const REF_AUDIO_RECOMMENDED_MAX_SEC = 30;
 
 /** Wan 3.0 の出力秒数（API は 2〜30 の整数） */
 export const WAN_MIN_DURATION = 2;
@@ -29,15 +35,52 @@ export const REF_VIDEO_TYPES: Record<string, string> = {
   "video/quicktime": "mov",
 };
 
-export type RefKind = "image" | "video";
+export const REF_AUDIO_TYPES: Record<string, string> = {
+  "audio/mpeg": "mp3",
+  "audio/mp3": "mp3",
+  "audio/mpeg3": "mp3",
+  "audio/x-mpeg": "mp3",
+  "audio/x-mp3": "mp3",
+  "audio/wav": "wav",
+  "audio/x-wav": "wav",
+  "audio/wave": "wav",
+  "audio/vnd.wave": "wav",
+  "audio/x-pn-wav": "wav",
+};
+
+export type RefKind = "image" | "video" | "audio";
+
+export const REF_KIND_LABEL: Record<RefKind, string> = {
+  image: "参照画像",
+  video: "参照動画",
+  audio: "参照音声",
+};
 
 export function refExtension(kind: RefKind, contentType: string): string | null {
   const type = contentType.toLowerCase().split(";")[0].trim();
-  return (kind === "image" ? REF_IMAGE_TYPES : REF_VIDEO_TYPES)[type] ?? null;
+  return (kind === "image" ? REF_IMAGE_TYPES : kind === "video" ? REF_VIDEO_TYPES : REF_AUDIO_TYPES)[type] ?? null;
+}
+
+/**
+ * 参照音声の種類（mp3 / wav）。MIME で判定し、MIME が空・不明（application/octet-stream など）なら拡張子で判定する。
+ */
+export function refAudioExtension(file: { name: string; type: string }): "mp3" | "wav" | null {
+  const byType = refExtension("audio", file.type || "");
+  if (byType === "mp3" || byType === "wav") return byType;
+  const type = (file.type || "").toLowerCase().split(";")[0].trim();
+  const unknownType = type === "" || type === "application/octet-stream" || type === "binary/octet-stream";
+  if (!unknownType) return null;
+  const name = file.name.toLowerCase();
+  return name.endsWith(".mp3") ? "mp3" : name.endsWith(".wav") ? "wav" : null;
+}
+
+/** 参照音声をストレージに保存するときの Content-Type（標準的な値にそろえる） */
+export function refAudioContentType(ext: "mp3" | "wav"): string {
+  return ext === "mp3" ? "audio/mpeg" : "audio/wav";
 }
 
 export function refMaxBytes(kind: RefKind): number {
-  return kind === "image" ? MAX_REF_IMAGE_BYTES : MAX_REF_VIDEO_BYTES;
+  return kind === "image" ? MAX_REF_IMAGE_BYTES : kind === "video" ? MAX_REF_VIDEO_BYTES : MAX_REF_AUDIO_BYTES;
 }
 
 export function formatBytes(bytes: number): string {
@@ -46,14 +89,17 @@ export function formatBytes(bytes: number): string {
 
 /** ファイルの種類・サイズを検証し、問題があれば日本語のエラーメッセージを返す（問題なしは null）。 */
 export function validateRefFile(kind: RefKind, file: { name: string; type: string; size: number }): string | null {
-  if (!refExtension(kind, file.type)) {
+  const typeOk = kind === "audio" ? Boolean(refAudioExtension(file)) : Boolean(refExtension(kind, file.type));
+  if (!typeOk) {
     return kind === "image"
       ? `「${file.name}」は参照画像に使えない形式です（JPEG / PNG / WebP のみ）。`
-      : `「${file.name}」は参照動画に使えない形式です（MP4 / MOV のみ）。`;
+      : kind === "video"
+        ? `「${file.name}」は参照動画に使えない形式です（MP4 / MOV のみ）。`
+        : `「${file.name}」は参照音声に使えない形式です（MP3 / WAV のみ）。`;
   }
   const max = refMaxBytes(kind);
   if (file.size > max) {
-    return `「${file.name}」は大きすぎます（${formatBytes(file.size)}）。${kind === "image" ? "参照画像" : "参照動画"}は1つ ${formatBytes(max)} までです。`;
+    return `「${file.name}」は大きすぎます（${formatBytes(file.size)}）。${REF_KIND_LABEL[kind]}は1つ ${formatBytes(max)} までです。`;
   }
   if (file.size <= 0) return `「${file.name}」は空のファイルです。`;
   return null;
@@ -68,7 +114,7 @@ export function refPublicPrefix(supabaseUrl: string, userId: string): string {
 export function isOwnRefUrl(url: unknown, prefix: string): url is string {
   if (typeof url !== "string" || !url.startsWith(prefix)) return false;
   const rest = url.slice(prefix.length);
-  return /^[0-9a-f-]{36}\.(jpg|png|webp|mp4|mov)$/i.test(rest);
+  return /^[0-9a-f-]{36}\.(jpg|png|webp|mp4|mov|mp3|wav)$/i.test(rest);
 }
 
 /** 参照URLから Storage 上のパス（refs/...）を取り出す */

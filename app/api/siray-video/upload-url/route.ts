@@ -9,6 +9,7 @@ import {
   refExtension,
   refMaxBytes,
   formatBytes,
+  REF_KIND_LABEL,
   type RefKind,
 } from "@/lib/video-ref";
 
@@ -49,7 +50,7 @@ export async function POST(req: NextRequest) {
     if (!access.ok) return NextResponse.json({ error: access.error }, { status: access.status });
 
     const body = (await req.json().catch(() => null)) as { kind?: unknown; contentType?: unknown; size?: unknown } | null;
-    const kind: RefKind | null = body?.kind === "image" || body?.kind === "video" ? body.kind : null;
+    const kind: RefKind | null = body?.kind === "image" || body?.kind === "video" || body?.kind === "audio" ? body.kind : null;
     const contentType = typeof body?.contentType === "string" ? body.contentType : "";
     const size = Number(body?.size);
     if (!kind) return NextResponse.json({ error: "kind が不正です" }, { status: 400 });
@@ -57,13 +58,13 @@ export async function POST(req: NextRequest) {
     const ext = refExtension(kind, contentType);
     if (!ext) {
       return NextResponse.json(
-        { error: kind === "image" ? "参照画像は JPEG / PNG / WebP のみ使えます" : "参照動画は MP4 / MOV のみ使えます" },
+        { error: kind === "image" ? "参照画像は JPEG / PNG / WebP のみ使えます" : kind === "video" ? "参照動画は MP4 / MOV のみ使えます" : "参照音声は MP3 / WAV のみ使えます" },
         { status: 400 }
       );
     }
     if (!Number.isFinite(size) || size <= 0 || size > refMaxBytes(kind)) {
       return NextResponse.json(
-        { error: (kind === "image" ? "参照画像" : "参照動画") + "は1つ " + formatBytes(refMaxBytes(kind)) + " までです" },
+        { error: REF_KIND_LABEL[kind] + "は1つ " + formatBytes(refMaxBytes(kind)) + " までです" },
         { status: 400 }
       );
     }

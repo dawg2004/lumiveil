@@ -17,6 +17,8 @@ export type VideoHistoryParams = {
   ref_image_count?: number;
   ref_video_count?: number;
   ref_video_sec?: number;
+  /** 参照音声（MP3 / WAV）の数。リファレンスのときだけ */
+  ref_audio_count?: number;
   /** Wan-3.0 で元画像をどう使ったか。"start" = スタートフレーム（i2v）、未指定 = リファレンス（ref2v） */
   image_mode?: "reference" | "start";
   /** スタートフレームのとき、エンドフレーム画像も使ったか */
@@ -63,7 +65,7 @@ export function readVideoHistoryParams(settings: unknown): VideoHistoryParams | 
     if (typeof raw.prompt_expansion_enable === "boolean") out.prompt_expansion_enable = raw.prompt_expansion_enable;
     if (raw.image_mode === "start" || raw.image_mode === "reference") out.image_mode = raw.image_mode;
     if (typeof raw.has_end_frame === "boolean") out.has_end_frame = raw.has_end_frame;
-    for (const k of ["duration", "seed", "ref_image_count", "ref_video_count", "ref_video_sec"] as const) {
+    for (const k of ["duration", "seed", "ref_image_count", "ref_video_count", "ref_video_sec", "ref_audio_count"] as const) {
       const n = num(raw[k]);
       if (n !== undefined) out[k] = n;
     }
@@ -100,6 +102,7 @@ export function formatVideoHistoryParams(p: VideoHistoryParams): string {
     const refs: string[] = [];
     if (p.ref_image_count !== undefined) refs.push("画像" + p.ref_image_count);
     if (p.ref_video_count !== undefined) refs.push("動画" + p.ref_video_count);
+    if (p.ref_audio_count !== undefined && p.ref_audio_count > 0) refs.push("音声" + p.ref_audio_count);
     if (refs.length > 0) parts.push("参照 " + refs.join("/"));
   }
   return parts.join("・");

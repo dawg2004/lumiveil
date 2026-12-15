@@ -8,6 +8,10 @@ import {
   MAX_REF_VIDEO_BYTES,
   MIN_REF_VIDEO_SEC,
   MAX_REF_VIDEO_SEC,
+  MAX_REF_AUDIOS,
+  MAX_REF_AUDIO_BYTES,
+  REF_AUDIO_RECOMMENDED_MIN_SEC,
+  REF_AUDIO_RECOMMENDED_MAX_SEC,
   formatBytes,
   validateRefFile,
 } from "@/lib/video-ref";
@@ -21,6 +25,47 @@ export type RefVideoItem = {
   /** プレビュー用の blob URL（削除時に revoke する） */
   previewUrl: string;
 };
+
+export type RefAudioItem = {
+  id: string;
+  file: File;
+  /** <audio> から読み取った長さ（秒）。読み取れなければ null */
+  duration: number | null;
+  /** 再生確認用の blob URL（削除時に revoke する） */
+  previewUrl: string;
+};
+
+/** 音声ファイルの長さ（秒）をブラウザで読み取る。読み取れなければ null（音声は長さで止めないので、失敗しても追加はできる）。 */
+export function readAudioDuration(file: File): Promise<{ duration: number | null; previewUrl: string }> {
+  return new Promise(resolve => {
+    const previewUrl = URL.createObjectURL(file);
+    const audio = document.createElement("audio");
+    audio.preload = "metadata";
+    let done = false;
+    const finish = (duration: number | null) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve({ duration, previewUrl });
+    };
+    const timer = setTimeout(() => finish(null), 10000);
+    audio.onloadedmetadata = () => {
+      const d = audio.duration;
+      finish(Number.isFinite(d) && d > 0 ? d : null);
+    };
+    audio.onerror = () => finish(null);
+    audio.src = previewUrl;
+  });
+}
+
+/** 参照音声の長さの注意（止めない）。推奨範囲なら null。 */
+export function refAudioDurationWarning(name: string, duration: number | null): string | null {
+  if (duration === null) return null;
+  if (duration < REF_AUDIO_RECOMMENDED_MIN_SEC || duration > REF_AUDIO_RECOMMENDED_MAX_SEC) {
+    return "「" + name + "」は" + duration.toFixed(1) + "秒です。参照音声は" + REF_AUDIO_RECOMMENDED_MIN_SEC + "〜15秒くらいがおすすめで、短すぎ・長すぎると生成エラーになることがあります。";
+  }
+  return null;
+}
 
 /** 動画ファイルの長さ（秒）をブラウザで読み取る。読み取れなければ reject。 */
 export function readVideoDuration(file: File): Promise<{ duration: number; previewUrl: string }> {
@@ -57,6 +102,8 @@ type Props = {
   onMessage: (m: string) => void;
   onExtraImagesChange: (files: File[]) => void;
   onRefVideosChange: (items: RefVideoItem[]) => void;
+  refAudios: RefAudioItem[];
+  onRefAudiosChange: (items: RefAudioItem[]) => void;
   /** 追加画像 i 番目をメイン（1 枚目）にする */
   onPromoteImage: (index: number) => void;
 };
@@ -105,9 +152,11 @@ const addBtn: CSSProperties = {
 export function VideoRefPanel({
   mainImage, extraImages, refVideos, disabled, message, onMessage,
   onExtraImagesChange, onRefVideosChange, onPromoteImage,
+  refAudios, onRefAudiosChange,
 }: Props) {
   const imageInput = useRef<HTMLInputElement>(null);
   const videoInput = useRef<HTMLInputElement>(null);
+  const audioInput = useRef<HTMLInputElement>(null);
 
   const extraUrls = useMemo(() => extraImages.map(f => URL.createObjectURL(f)), [extraImages]);
   useEffect(() => () => extraUrls.forEach(u => URL.revokeObjectURL(u)), [extraUrls]);
@@ -162,6 +211,36 @@ export function VideoRefPanel({
     }
     if (items.length > 0) onRefVideosChange([...refVideos, ...items]);
     onMessage(errors.join("\n"));
+  };
+
+  const addAudios = async (list: FileList | null) => {
+    if (!list || list.length === 0) return;
+    const incoming = Array.from(list);
+    const errors: string[] = [];
+    const warnings: string[] = [];
+    const items: RefAudioItem[] = [];
+    let room = MAX_REF_AUDIOS - refAudios.length;
+    for (const f of incoming) {
+      if (room <= 0) {
+        errors.push("参照音声は最大" + MAX_REF_AUDIOS + "つまでです。");
+        break;
+      }
+      const err = validateRefFile("audio", f);
+      if (err) { errors.push(err); continue; }
+      const { duration, previewUrl } = await readAudioDuration(f);
+      const w = refAudioDurationWarning(f.name, duration);
+      if (w) warnings.push(w);
+      items.push({ id: crypto.randomUUID(), file: f, duration, previewUrl });
+      room -= 1;
+    }
+    if (items.length > 0) onRefAudiosChange([...refAudios, ...items]);
+    onMessage([...errors, ...warnings].join("\n"));
+  };
+
+  const removeAudio = (id: string) => {
+    const target = refAudios.find(a => a.id === id);
+    if (target) URL.revokeObjectURL(target.previewUrl);
+    onRefAudiosChange(refAudios.filter(a => a.id !== id));
   };
 
   const removeVideo = (id: string) => {
@@ -269,6 +348,50 @@ export function VideoRefPanel({
           参照動画の合計 {totalVideoSec.toFixed(1)}秒 → 課金対象は {Math.min(WAN_INPUT_VIDEO_BILLABLE_CAP_SEC, Math.ceil(totalVideoSec))}秒
         </div>
       )}
+
+      <div style={{ fontSize: 10, color: "#444", margin: "18px 0 7px", letterSpacing: "0.05em", fontWeight: 500 }}>
+        参照音声（MP3／WAV・最大{MAX_REF_AUDIOS}つ）{refAudios.length > 0 ? " " + refAudios.length + " / " + MAX_REF_AUDIOS : ""}
+      </div>
+      <div style={{ fontSize: 11, color: "#6a6258", marginBottom: 8, lineHeight: 1.6 }}>
+        声や雰囲気のお手本に使われます。1人の声だけ・2〜15秒くらいがおすすめ。1つ {formatBytes(MAX_REF_AUDIO_BYTES)}まで。
+      </div>
+      {refAudios.length > 0 && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 10 }}>
+          {refAudios.map((a, i) => {
+            const warn = a.duration !== null && (a.duration < REF_AUDIO_RECOMMENDED_MIN_SEC || a.duration > REF_AUDIO_RECOMMENDED_MAX_SEC);
+            return (
+              <div key={a.id} style={{ position: "relative", borderRadius: 8, background: "#f4efe6", border: "1px solid #a89e8e", padding: "8px 40px 8px 10px" }}>
+                <div style={{ fontSize: 12, color: "#222", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={a.file.name}>
+                  音声{i + 1}：{a.file.name}
+                </div>
+                <div style={{ fontSize: 10, color: warn ? "#b06a00" : "#6a6258", marginTop: 2 }}>
+                  {a.duration !== null ? a.duration.toFixed(1) + "秒" : "長さ不明"} · {formatBytes(a.file.size)}{warn ? "（2〜15秒くらいがおすすめ）" : ""}
+                </div>
+                <audio src={a.previewUrl} controls preload="metadata" style={{ width: "100%", height: 32, marginTop: 6 }} />
+                <button type="button" aria-label="この参照音声を削除" disabled={disabled} onClick={() => removeAudio(a.id)} style={removeBtn}>
+                  ×
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      )}
+      <input
+        ref={audioInput}
+        type="file"
+        accept="audio/mpeg,audio/mp3,audio/wav,audio/x-wav,audio/wave,.mp3,.wav"
+        multiple
+        style={{ display: "none" }}
+        onChange={e => { void addAudios(e.target.files); e.target.value = ""; }}
+      />
+      <button
+        type="button"
+        disabled={disabled || refAudios.length >= MAX_REF_AUDIOS}
+        onClick={() => audioInput.current?.click()}
+        style={{ ...addBtn, opacity: disabled || refAudios.length >= MAX_REF_AUDIOS ? 0.5 : 1 }}
+      >
+        ＋ 参照音声を追加（あと{MAX_REF_AUDIOS - refAudios.length}つ）
+      </button>
       {message && (
         <div style={{ marginTop: 8, fontSize: 11, color: "#b03a3a", whiteSpace: "pre-line", lineHeight: 1.6 }}>{message}</div>
       )}
