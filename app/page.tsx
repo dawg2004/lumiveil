@@ -28,7 +28,7 @@ import AspectRatioSelect from "@/components/AspectRatioSelect";
 import { VideoRefPanel, type RefVideoItem, type RefAudioItem } from "@/components/VideoRefPanel";
 import { uploadRefFile } from "@/lib/video-ref-client";
 import { VideoFrameModePanel, type VideoImageMode } from "@/components/VideoFrameModePanel";
-import { MAX_REF_IMAGES, MAX_REF_VIDEOS, MAX_REF_AUDIOS, WAN_MIN_DURATION, WAN_MAX_DURATION } from "@/lib/video-ref";
+import { MAX_REF_IMAGES, MAX_REF_VIDEOS, MAX_REF_AUDIOS, WAN_MIN_DURATION, WAN_MAX_DURATION, WAN_INPUT_VIDEO_PLUS_OUTPUT_MAX_SEC, REF_DURATION_TOLERANCE_SEC } from "@/lib/video-ref";
 import { formatVideoHistoryParams, type VideoHistoryParams } from "@/lib/video-history-settings";
 import type { EditAspectRatio } from "@/lib/edit-aspect-ratio";
 import { CopyPromptButton, ExpandableHistoryPrompt, stripHistoryModeLabel } from "@/components/ExpandableHistoryPrompt";
@@ -1493,6 +1493,18 @@ export default function Home() {
         return;
       }
     }
+    // Wan 3.0: 参照動画を入れたときは、参照動画の合計 + 出力秒数が 30 秒まで。勝手に尺は変えず、理由を表示して止める。
+    if (videoModel === "siray_wan30" && videoImageMode !== "start" && videoRefVideos.length > 0) {
+      const inSec = videoRefVideos.reduce((sum, v) => sum + v.duration, 0);
+      if (inSec + videoDuration > WAN_INPUT_VIDEO_PLUS_OUTPUT_MAX_SEC + REF_DURATION_TOLERANCE_SEC) {
+        setVideoStatus(
+          "参照動画を入れるときは、参照動画の合計と出力の長さを合わせて " + WAN_INPUT_VIDEO_PLUS_OUTPUT_MAX_SEC +
+          "秒までです（参照動画 " + inSec.toFixed(1) + "秒 + 出力 " + videoDuration + "秒）。出力の長さを " +
+          Math.max(WAN_MIN_DURATION, Math.floor(WAN_INPUT_VIDEO_PLUS_OUTPUT_MAX_SEC - inSec)) + "秒以下にするか、参照動画を短くしてね。"
+        );
+        return;
+      }
+    }
     setVideoLoading(true);
     setVideoStitchPart1(null);
     setVideoStitchPart2(null);
@@ -1538,6 +1550,7 @@ export default function Home() {
         formData.append("imageUrls", JSON.stringify(imageUrls));
         formData.append("videoUrls", JSON.stringify(videoUrls));
         formData.append("videoDurations", JSON.stringify(videoItems.map(v => Math.round(v.duration * 100) / 100)));
+        formData.append("audioDurations", JSON.stringify(audioItems.map(a => (a.duration === null ? null : Math.round(a.duration * 100) / 100))));
         formData.append("audioUrls", JSON.stringify(audioUrls));
         formData.append("imageMode", startFrame ? "start" : "reference");
         if (endImageUrl) formData.append("endImageUrl", endImageUrl);
@@ -4559,6 +4572,14 @@ export default function Home() {
                           </button>
                         ))}
                       </div>
+                      {videoModel === "siray_wan30" && !videoStartFrame && videoRefVideos.length > 0 &&
+                        videoRefVideoSec + videoDuration > WAN_INPUT_VIDEO_PLUS_OUTPUT_MAX_SEC + REF_DURATION_TOLERANCE_SEC && (
+                        <div style={{ marginTop: 8, fontSize: 11, color: "#b03a3a", lineHeight: 1.6 }}>
+                          参照動画を入れるときは、参照動画の合計と出力の長さを合わせて {WAN_INPUT_VIDEO_PLUS_OUTPUT_MAX_SEC}秒までです
+                          （参照動画 {videoRefVideoSec.toFixed(1)}秒 + 出力 {videoDuration}秒）。
+                          出力の長さを {Math.max(WAN_MIN_DURATION, Math.floor(WAN_INPUT_VIDEO_PLUS_OUTPUT_MAX_SEC - videoRefVideoSec))}秒以下にするか、参照動画を短くしてね。
+                        </div>
+                      )}
                     </div>
                   ) : (
                   <div style={buttonRowStyle}>
