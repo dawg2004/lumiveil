@@ -21,6 +21,12 @@ import {
   MAX_REF_IMAGE_BYTES,
   MIN_REF_VIDEO_SEC,
   MAX_REF_VIDEO_SEC,
+  MAX_REF_VIDEO_TOTAL_SEC,
+  MIN_REF_AUDIO_SEC,
+  MAX_REF_AUDIO_SEC,
+  MAX_REF_AUDIO_TOTAL_SEC,
+  WAN_INPUT_VIDEO_PLUS_OUTPUT_MAX_SEC,
+  REF_DURATION_TOLERANCE_SEC,
   REF_BUCKET,
   isOwnRefUrl,
   refExtension,
@@ -307,13 +313,57 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "参照動画の長さの情報が足りません" }, { status: 400 });
     }
     const videoDurations = videoDurationsParsed.map((v) => Number(v));
-    if (videoDurations.some((v) => !Number.isFinite(v) || v < MIN_REF_VIDEO_SEC - 0.5 || v > MAX_REF_VIDEO_SEC + 0.5)) {
+    if (videoDurations.some((v) => !Number.isFinite(v) || v < MIN_REF_VIDEO_SEC - REF_DURATION_TOLERANCE_SEC || v > MAX_REF_VIDEO_SEC + REF_DURATION_TOLERANCE_SEC)) {
       return NextResponse.json(
         { error: "参照動画は1本あたり " + MIN_REF_VIDEO_SEC + "〜" + MAX_REF_VIDEO_SEC + " 秒にしてください" },
         { status: 400 }
       );
     }
     const inputVideoSec = videoDurations.reduce((sum, v) => sum + v, 0);
+    if (inputVideoSec > MAX_REF_VIDEO_TOTAL_SEC + REF_DURATION_TOLERANCE_SEC) {
+      return NextResponse.json(
+        { error: "参照動画は合計 " + MAX_REF_VIDEO_TOTAL_SEC + " 秒までです（今 " + inputVideoSec.toFixed(1) + " 秒）" },
+        { status: 400 }
+      );
+    }
+    // Wan 3.0: 参照動画を入れたときは、参照動画の合計 + 出力秒数が 30 秒まで
+    if (videoUrls.length > 0 && inputVideoSec + duration > WAN_INPUT_VIDEO_PLUS_OUTPUT_MAX_SEC + REF_DURATION_TOLERANCE_SEC) {
+      return NextResponse.json(
+        {
+          error:
+            "参照動画を入れるときは、参照動画の合計と出力の長さを合わせて " + WAN_INPUT_VIDEO_PLUS_OUTPUT_MAX_SEC +
+            " 秒までです（参照動画 " + inputVideoSec.toFixed(1) + " 秒 + 出力 " + duration + " 秒）。出力の長さを短くしてください",
+        },
+        { status: 400 }
+      );
+    }
+    // 参照音声の長さ（クライアントが <audio> から読み取った秒数。読めなかったものは null）。送られてきたときだけ確認する。
+    const audioDurationsRaw = formData.get("audioDurations");
+    if (!startFrameMode && audioDurationsRaw !== null && audioUrls.length > 0) {
+      const parsed = parseJsonArray(audioDurationsRaw);
+      if (!parsed || parsed.length !== audioUrls.length) {
+        return NextResponse.json({ error: "参照音声の長さの情報が足りません" }, { status: 400 });
+      }
+      let totalAudio = 0;
+      for (const v of parsed) {
+        if (v === null) continue;
+        const d = Number(v);
+        if (!Number.isFinite(d)) return NextResponse.json({ error: "参照音声の長さの情報が不正です" }, { status: 400 });
+        if (d < MIN_REF_AUDIO_SEC - REF_DURATION_TOLERANCE_SEC || d > MAX_REF_AUDIO_SEC + REF_DURATION_TOLERANCE_SEC) {
+          return NextResponse.json(
+            { error: "参照音声は1つあたり " + MIN_REF_AUDIO_SEC + "〜" + MAX_REF_AUDIO_SEC + " 秒にしてください（" + d.toFixed(1) + " 秒）" },
+            { status: 400 }
+          );
+        }
+        totalAudio += d;
+      }
+      if (totalAudio > MAX_REF_AUDIO_TOTAL_SEC + REF_DURATION_TOLERANCE_SEC) {
+        return NextResponse.json(
+          { error: "参照音声は合計 " + MAX_REF_AUDIO_TOTAL_SEC + " 秒までです（今 " + totalAudio.toFixed(1) + " 秒）" },
+          { status: 400 }
+        );
+      }
+    }
 
     // 旧形式（file を直接送る）との互換。参照画像が 1 枚も無いときだけ使う。
     const hasLegacyFile = legacyFile instanceof File;

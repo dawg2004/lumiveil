@@ -8,10 +8,13 @@ import {
   MAX_REF_VIDEO_BYTES,
   MIN_REF_VIDEO_SEC,
   MAX_REF_VIDEO_SEC,
+  MAX_REF_VIDEO_TOTAL_SEC,
   MAX_REF_AUDIOS,
   MAX_REF_AUDIO_BYTES,
-  REF_AUDIO_RECOMMENDED_MIN_SEC,
-  REF_AUDIO_RECOMMENDED_MAX_SEC,
+  MIN_REF_AUDIO_SEC,
+  MAX_REF_AUDIO_SEC,
+  MAX_REF_AUDIO_TOTAL_SEC,
+  REF_DURATION_TOLERANCE_SEC,
   formatBytes,
   validateRefFile,
 } from "@/lib/video-ref";
@@ -56,15 +59,6 @@ export function readAudioDuration(file: File): Promise<{ duration: number | null
     audio.onerror = () => finish(null);
     audio.src = previewUrl;
   });
-}
-
-/** 参照音声の長さの注意（止めない）。推奨範囲なら null。 */
-export function refAudioDurationWarning(name: string, duration: number | null): string | null {
-  if (duration === null) return null;
-  if (duration < REF_AUDIO_RECOMMENDED_MIN_SEC || duration > REF_AUDIO_RECOMMENDED_MAX_SEC) {
-    return "「" + name + "」は" + duration.toFixed(1) + "秒です。参照音声は" + REF_AUDIO_RECOMMENDED_MIN_SEC + "〜15秒くらいがおすすめで、短すぎ・長すぎると生成エラーになることがあります。";
-  }
-  return null;
 }
 
 /** 動画ファイルの長さ（秒）をブラウザで読み取る。読み取れなければ reject。 */
@@ -189,6 +183,7 @@ export function VideoRefPanel({
     const errors: string[] = [];
     const items: RefVideoItem[] = [];
     let room = MAX_REF_VIDEOS - refVideos.length;
+    let total = refVideos.reduce((s, v) => s + v.duration, 0);
     for (const f of incoming) {
       if (room <= 0) {
         errors.push("参照動画は最大" + MAX_REF_VIDEOS + "本までです。");
@@ -198,11 +193,17 @@ export function VideoRefPanel({
       if (err) { errors.push(err); continue; }
       try {
         const { duration, previewUrl } = await readVideoDuration(f);
-        if (duration < MIN_REF_VIDEO_SEC - 0.5 || duration > MAX_REF_VIDEO_SEC + 0.5) {
+        if (duration < MIN_REF_VIDEO_SEC - REF_DURATION_TOLERANCE_SEC || duration > MAX_REF_VIDEO_SEC + REF_DURATION_TOLERANCE_SEC) {
           URL.revokeObjectURL(previewUrl);
-          errors.push("「" + f.name + "」は" + duration.toFixed(1) + "秒です。参照動画は1本あたり " + MIN_REF_VIDEO_SEC + "〜" + MAX_REF_VIDEO_SEC + " 秒にしてください。");
+          errors.push("「" + f.name + "」は" + duration.toFixed(1) + "秒です。参照動画は1本 " + MIN_REF_VIDEO_SEC + "〜" + MAX_REF_VIDEO_SEC + "秒にしてください。" + MAX_REF_VIDEO_SEC + "秒以内に切ってから入れてね。");
           continue;
         }
+        if (total + duration > MAX_REF_VIDEO_TOTAL_SEC + REF_DURATION_TOLERANCE_SEC) {
+          URL.revokeObjectURL(previewUrl);
+          errors.push("参照動画は合計" + MAX_REF_VIDEO_TOTAL_SEC + "秒まで（今" + total.toFixed(1) + "秒＋「" + f.name + "」" + duration.toFixed(1) + "秒）。");
+          continue;
+        }
+        total += duration;
         items.push({ id: crypto.randomUUID(), file: f, duration, previewUrl });
         room -= 1;
       } catch (e) {
@@ -220,6 +221,8 @@ export function VideoRefPanel({
     const warnings: string[] = [];
     const items: RefAudioItem[] = [];
     let room = MAX_REF_AUDIOS - refAudios.length;
+    // 長さが読めなかった音声（null）は合計に含めない
+    let total = refAudios.reduce((s, a) => s + (a.duration ?? 0), 0);
     for (const f of incoming) {
       if (room <= 0) {
         errors.push("参照音声は最大" + MAX_REF_AUDIOS + "つまでです。");
@@ -228,8 +231,25 @@ export function VideoRefPanel({
       const err = validateRefFile("audio", f);
       if (err) { errors.push(err); continue; }
       const { duration, previewUrl } = await readAudioDuration(f);
-      const w = refAudioDurationWarning(f.name, duration);
-      if (w) warnings.push(w);
+      if (duration === null) {
+        warnings.push("「" + f.name + "」の長さを読み取れませんでした。参照音声は1つ" + MIN_REF_AUDIO_SEC + "〜" + MAX_REF_AUDIO_SEC + "秒・合計" + MAX_REF_AUDIO_TOTAL_SEC + "秒までなので、長さを確認してね。");
+      } else {
+        if (duration < MIN_REF_AUDIO_SEC - REF_DURATION_TOLERANCE_SEC || duration > MAX_REF_AUDIO_SEC + REF_DURATION_TOLERANCE_SEC) {
+          URL.revokeObjectURL(previewUrl);
+          errors.push(
+            duration > MAX_REF_AUDIO_SEC
+              ? "音声は1つ" + MAX_REF_AUDIO_SEC + "秒まで（この音声は" + duration.toFixed(1) + "秒）。" + MAX_REF_AUDIO_SEC + "秒以内に切ってから入れてね"
+              : "音声は1つ" + MIN_REF_AUDIO_SEC + "秒以上にしてね（この音声は" + duration.toFixed(1) + "秒）"
+          );
+          continue;
+        }
+        if (total + duration > MAX_REF_AUDIO_TOTAL_SEC + REF_DURATION_TOLERANCE_SEC) {
+          URL.revokeObjectURL(previewUrl);
+          errors.push("参照音声は合計" + MAX_REF_AUDIO_TOTAL_SEC + "秒まで（今" + total.toFixed(1) + "秒＋「" + f.name + "」" + duration.toFixed(1) + "秒）。");
+          continue;
+        }
+        total += duration;
+      }
       items.push({ id: crypto.randomUUID(), file: f, duration, previewUrl });
       room -= 1;
     }
@@ -309,7 +329,7 @@ export function VideoRefPanel({
         参照動画{refVideos.length > 0 ? " " + refVideos.length + " / " + MAX_REF_VIDEOS + "本" : "（最大" + MAX_REF_VIDEOS + "本）"}
       </div>
       <div style={{ fontSize: 11, color: "#6a6258", marginBottom: 8, lineHeight: 1.6 }}>
-        動きや雰囲気の手本にする動画です。MP4 / MOV・1本 {MIN_REF_VIDEO_SEC}〜{MAX_REF_VIDEO_SEC}秒・{formatBytes(MAX_REF_VIDEO_BYTES)}まで。
+        動きや雰囲気の手本にする動画です。MP4 / MOV・1本 {MIN_REF_VIDEO_SEC}〜{MAX_REF_VIDEO_SEC}秒・合計{MAX_REF_VIDEO_TOTAL_SEC}秒まで・{formatBytes(MAX_REF_VIDEO_BYTES)}まで。
         参照動画も秒数ぶん課金されます（合計{WAN_INPUT_VIDEO_BILLABLE_CAP_SEC}秒まで）。
       </div>
       {refVideos.length > 0 && (
@@ -345,7 +365,7 @@ export function VideoRefPanel({
       </button>
       {refVideos.length > 0 && (
         <div style={{ marginTop: 6, fontSize: 11, color: "#6a6258" }}>
-          参照動画の合計 {totalVideoSec.toFixed(1)}秒 → 課金対象は {Math.min(WAN_INPUT_VIDEO_BILLABLE_CAP_SEC, Math.ceil(totalVideoSec))}秒
+          参照動画の合計 {totalVideoSec.toFixed(1)} / {MAX_REF_VIDEO_TOTAL_SEC}秒 → 課金対象は {Math.min(WAN_INPUT_VIDEO_BILLABLE_CAP_SEC, Math.ceil(totalVideoSec))}秒
         </div>
       )}
 
@@ -353,19 +373,19 @@ export function VideoRefPanel({
         参照音声（MP3／WAV・最大{MAX_REF_AUDIOS}つ）{refAudios.length > 0 ? " " + refAudios.length + " / " + MAX_REF_AUDIOS : ""}
       </div>
       <div style={{ fontSize: 11, color: "#6a6258", marginBottom: 8, lineHeight: 1.6 }}>
-        声や雰囲気のお手本に使われます。1人の声だけ・2〜15秒くらいがおすすめ。1つ {formatBytes(MAX_REF_AUDIO_BYTES)}まで。
+        声や雰囲気のお手本に使われます。1人の声だけがおすすめ。1つ{MIN_REF_AUDIO_SEC}〜{MAX_REF_AUDIO_SEC}秒・合計{MAX_REF_AUDIO_TOTAL_SEC}秒まで・1つ {formatBytes(MAX_REF_AUDIO_BYTES)}まで。
       </div>
       {refAudios.length > 0 && (
         <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 10 }}>
           {refAudios.map((a, i) => {
-            const warn = a.duration !== null && (a.duration < REF_AUDIO_RECOMMENDED_MIN_SEC || a.duration > REF_AUDIO_RECOMMENDED_MAX_SEC);
+            const warn = a.duration === null;
             return (
               <div key={a.id} style={{ position: "relative", borderRadius: 8, background: "#f4efe6", border: "1px solid #a89e8e", padding: "8px 40px 8px 10px" }}>
                 <div style={{ fontSize: 12, color: "#222", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={a.file.name}>
                   音声{i + 1}：{a.file.name}
                 </div>
                 <div style={{ fontSize: 10, color: warn ? "#b06a00" : "#6a6258", marginTop: 2 }}>
-                  {a.duration !== null ? a.duration.toFixed(1) + "秒" : "長さ不明"} · {formatBytes(a.file.size)}{warn ? "（2〜15秒くらいがおすすめ）" : ""}
+                  {a.duration !== null ? a.duration.toFixed(1) + "秒" : "長さ不明"} · {formatBytes(a.file.size)}{warn ? "（長さを確認してね）" : ""}
                 </div>
                 <audio src={a.previewUrl} controls preload="metadata" style={{ width: "100%", height: 32, marginTop: 6 }} />
                 <button type="button" aria-label="この参照音声を削除" disabled={disabled} onClick={() => removeAudio(a.id)} style={removeBtn}>
@@ -384,6 +404,11 @@ export function VideoRefPanel({
         style={{ display: "none" }}
         onChange={e => { void addAudios(e.target.files); e.target.value = ""; }}
       />
+      {refAudios.length > 0 && (
+        <div style={{ marginBottom: 6, fontSize: 11, color: "#6a6258" }}>
+          参照音声の合計 {refAudios.reduce((s, a) => s + (a.duration ?? 0), 0).toFixed(1)} / {MAX_REF_AUDIO_TOTAL_SEC}秒
+        </div>
+      )}
       <button
         type="button"
         disabled={disabled || refAudios.length >= MAX_REF_AUDIOS}

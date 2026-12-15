@@ -11,15 +11,23 @@ export const MAX_REF_IMAGES = 10;
 export const MAX_REF_VIDEOS = 5;
 export const MAX_REF_IMAGE_BYTES = 10 * 1024 * 1024;
 export const MAX_REF_VIDEO_BYTES = 50 * 1024 * 1024;
-/** 参照動画 1 本あたりの長さ（秒） */
-export const MIN_REF_VIDEO_SEC = 2;
-export const MAX_REF_VIDEO_SEC = 30;
+/** 参照動画 1 本あたりの長さ（秒）。Wan 3.0 公式: 1 本 1〜15 秒 */
+export const MIN_REF_VIDEO_SEC = 1;
+export const MAX_REF_VIDEO_SEC = 15;
+/** 参照動画の合計の長さ（秒）。Wan 3.0 公式: 合計 15 秒まで */
+export const MAX_REF_VIDEO_TOTAL_SEC = 15;
+/** 参照動画を入れたとき、参照動画の合計 + 出力秒数の上限（秒） */
+export const WAN_INPUT_VIDEO_PLUS_OUTPUT_MAX_SEC = 30;
+/** 長さ判定の許容誤差（秒）。ファイルの実長がわずかにずれることがあるため */
+export const REF_DURATION_TOLERANCE_SEC = 0.1;
 /** 参照音声（MP3 / WAV）の上限。ref2v の audios は最大 5 つ */
 export const MAX_REF_AUDIOS = 5;
 export const MAX_REF_AUDIO_BYTES = 15 * 1024 * 1024;
-/** 参照音声の推奨の長さ（秒）。範囲外は警告だけ（Wan 3.0 の実際の制限は不明なため止めない） */
-export const REF_AUDIO_RECOMMENDED_MIN_SEC = 2;
-export const REF_AUDIO_RECOMMENDED_MAX_SEC = 30;
+/** 参照音声 1 つあたりの長さ（秒）。Wan 3.0 公式: 1 つ 1〜15 秒 */
+export const MIN_REF_AUDIO_SEC = 1;
+export const MAX_REF_AUDIO_SEC = 15;
+/** 参照音声の合計の長さ（秒）。Wan 3.0 公式: 合計 15 秒まで */
+export const MAX_REF_AUDIO_TOTAL_SEC = 15;
 
 /** Wan 3.0 の出力秒数（API は 2〜30 の整数） */
 export const WAN_MIN_DURATION = 2;
