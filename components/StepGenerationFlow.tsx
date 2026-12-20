@@ -15,6 +15,13 @@ import { detectFirstFace, type FaceBox } from "@/lib/faceDetector";
 import { flux2Credits, siraySeedreamCredits } from "@/lib/pricing";
 import { saveFileAs } from "@/lib/save-file";
 import {
+  RECOVERY_MISSING_MESSAGE,
+  fetchHistorySnapshot,
+  historyIdSet,
+  isNetworkError,
+  waitForRecoveredHistory,
+} from "@/lib/generation-recovery";
+import {
   BACKGROUND_COMPOSITE_PROMPT,
   BACKGROUND_PRESET_LABELS,
   BACKGROUND_PROMPTS,
@@ -535,6 +542,9 @@ export default function StepGenerationFlow({
     setBusyLabel(label);
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    const startedAt = Date.now();
+    const knownIds = historyIdSet(await fetchHistorySnapshot(null));
+    const sentPrompt = String(formData.get("prompt") ?? "");
 
     try {
       const response = await fetch("/api/edit", {
@@ -556,6 +566,23 @@ export default function StepGenerationFlow({
       }
 
       return data.url;
+    } catch (error) {
+      // スマホで応答待ち中に通信が切れた場合（"Load failed" など）。サーバー側は生成を続けて履歴に保存しているので拾い直す
+      if (isNetworkError(error)) {
+        setBusyLabel("通信が途切れました。生成結果を確認しています…");
+        const found = await waitForRecoveredHistory({
+          getToken: async () => null,
+          startedAt,
+          knownIds,
+          mediaType: "image",
+          promptEquals: "画像編集: " + sentPrompt,
+          expectedCount: 1,
+          timeoutMs: 5 * 60 * 1000,
+        });
+        if (found[0]) return found[0].generated_image_url;
+        throw new Error(RECOVERY_MISSING_MESSAGE);
+      }
+      throw error;
     } finally {
       clearTimeout(timeoutId);
     }

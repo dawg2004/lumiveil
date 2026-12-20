@@ -27,6 +27,15 @@ import StepGenerationFlow from "@/components/StepGenerationFlow";
 import AspectRatioSelect from "@/components/AspectRatioSelect";
 import { VideoRefPanel, type RefVideoItem, type RefAudioItem } from "@/components/VideoRefPanel";
 import { uploadRefFile } from "@/lib/video-ref-client";
+import {
+  RECOVERY_CHECKING_MESSAGE,
+  RECOVERY_MISSING_MESSAGE,
+  fetchHistorySnapshot,
+  historyIdSet,
+  isNetworkError,
+  scrollIntoViewById,
+  waitForRecoveredHistory,
+} from "@/lib/generation-recovery";
 import { VideoFrameModePanel, type VideoImageMode } from "@/components/VideoFrameModePanel";
 import { MAX_REF_IMAGES, MAX_REF_VIDEOS, MAX_REF_AUDIOS, WAN_MIN_DURATION, WAN_MAX_DURATION, WAN_INPUT_VIDEO_PLUS_OUTPUT_MAX_SEC, REF_DURATION_TOLERANCE_SEC } from "@/lib/video-ref";
 import { formatVideoHistoryParams, type VideoHistoryParams } from "@/lib/video-history-settings";
@@ -531,7 +540,17 @@ export default function Home() {
     }
 
     return refreshed.session?.access_token ?? null;
+
   }, []);
+
+  // 通信が途切れたとき用に、生成開始前の履歴 ID を控えておく
+  const beginHistoryWatch = useCallback(async () => {
+    const startedAt = Date.now();
+    let token: string | null = null;
+    try { token = await getAuthToken(); } catch { token = null; }
+    const knownIds = historyIdSet(await fetchHistorySnapshot(token));
+    return { startedAt, knownIds };
+  }, [getAuthToken]);
 
   const runMosaic = useCallback(
     async (mode: MosaicMode) => {
@@ -553,6 +572,7 @@ export default function Home() {
             ? "ガウス加工中..."
             : "自動モザイク加工中..."
       );
+      const watch = await beginHistoryWatch();
 
       try {
         const response = await fetch(mosaicSrc);
@@ -619,13 +639,35 @@ export default function Home() {
         setMosaicImage(URL.createObjectURL(resultBlob));
         setMosaicStage("加工が完了しました。");
       } catch (error) {
-        const message = error instanceof Error ? error.message : "モザイク処理に失敗しました";
-        setMosaicStage(message);
+        let recovered = false;
+        if (isNetworkError(error)) {
+          setMosaicStage(RECOVERY_CHECKING_MESSAGE);
+          const found = await waitForRecoveredHistory({
+            getToken: getAuthToken,
+            startedAt: watch.startedAt,
+            knownIds: watch.knownIds,
+            mediaType: "image",
+            promptEquals: precise ? "モザイク加工（AI高精度）" : "モザイク加工",
+            expectedCount: 1,
+            timeoutMs: 2 * 60 * 1000,
+          });
+          if (found[0]) {
+            setMosaicImage(found[0].generated_image_url);
+            setMosaicStage("通信が途切れましたが、加工結果を履歴から取得しました。");
+            void loadHistory();
+            void loadCredits();
+            scrollIntoViewById("mosaic-result-anchor");
+            recovered = true;
+          }
+        }
+        if (!recovered) {
+          setMosaicStage(isNetworkError(error) ? RECOVERY_MISSING_MESSAGE : error instanceof Error ? error.message : "モザイク処理に失敗しました");
+        }
       } finally {
         setMosaicLoading(false);
       }
     },
-    [buildAdjustedPolygon, mosaicArea, mosaicBox, mosaicPrecision, mosaicRegions, mosaicSrc, mosaicStrength, mosaicTargets, getAuthToken]
+    [beginHistoryWatch, buildAdjustedPolygon, mosaicArea, mosaicBox, mosaicPrecision, mosaicRegions, mosaicSrc, mosaicStrength, mosaicTargets, getAuthToken]
   );
 
   const favoritesHeaders = useCallback(async (json = false) => {
@@ -1136,6 +1178,7 @@ export default function Home() {
 
       setBgLoading(true);
       setBgStatus(label);
+      const watch = await beginHistoryWatch();
 
       try {
         const formData = new FormData();
@@ -1156,12 +1199,35 @@ export default function Home() {
         void loadHistory();
         setBgStatus("生成が完了しました。");
       } catch (error) {
-        setBgStatus(error instanceof Error ? error.message : "背景生成に失敗しました");
+        let recovered = false;
+        if (isNetworkError(error)) {
+          setBgStatus(RECOVERY_CHECKING_MESSAGE);
+          const found = await waitForRecoveredHistory({
+            getToken: getAuthToken,
+            startedAt: watch.startedAt,
+            knownIds: watch.knownIds,
+            mediaType: "image",
+            promptEquals: "画像編集: " + prompt,
+            expectedCount: 1,
+            timeoutMs: 5 * 60 * 1000,
+          });
+          if (found[0]) {
+            setBgResult(found[0].generated_image_url);
+            setBgStatus("通信が途切れましたが、生成結果を履歴から取得しました。");
+            void loadHistory();
+            void loadCredits();
+            scrollIntoViewById("bg-result-anchor");
+            recovered = true;
+          }
+        }
+        if (!recovered) {
+          setBgStatus(isNetworkError(error) ? RECOVERY_MISSING_MESSAGE : error instanceof Error ? error.message : "背景生成に失敗しました");
+        }
       } finally {
         setBgLoading(false);
       }
     },
-    [bgFile, bgModel, getAuthToken, loadHistory]
+    [beginHistoryWatch, bgFile, bgModel, getAuthToken, loadCredits, loadHistory]
   );
 
   const runBgPreset = useCallback(
@@ -1212,6 +1278,7 @@ export default function Home() {
     if (!editFile) return;
 
     setEditLoading(true);
+    const watch = await beginHistoryWatch();
 
     try {
       const formData = new FormData();
@@ -1255,11 +1322,47 @@ export default function Home() {
         setEditStatus("編集が完了しました。");
       }
     } catch (error) {
-      setEditStatus(error instanceof Error ? error.message : "編集に失敗しました");
+      let recovered = false;
+      if (isNetworkError(error)) {
+        // iOS などで応答待ち中に通信が切れた場合。サーバー側は生成を続けて履歴に保存しているので拾い直す
+        setEditStatus(RECOVERY_CHECKING_MESSAGE);
+        const found = await waitForRecoveredHistory({
+          getToken: getAuthToken,
+          startedAt: watch.startedAt,
+          knownIds: watch.knownIds,
+          mediaType: "image",
+          promptEquals: "画像編集: " + editPrompt,
+          expectedCount: editOutputCount,
+          timeoutMs: 5 * 60 * 1000,
+        });
+        if (found.length > 0) {
+          const urls = found.map(item => item.generated_image_url);
+          if (urls.length > 1) {
+            setEditResult(null);
+            setEditResults(urls);
+          } else {
+            setEditResult(urls[0]);
+            setEditResults([]);
+          }
+          lastSavedEditResultRef.current = urls[0];
+          setEditStatus(
+            urls.length < editOutputCount
+              ? "通信が途切れましたが、生成結果 " + urls.length + "枚を履歴から取得しました（残りは履歴タブで確認してね）。"
+              : "通信が途切れましたが、生成結果を履歴から取得しました。"
+          );
+          void loadHistory();
+          void loadCredits();
+          if (urls.length === 1) scrollIntoViewById("edit-result-anchor");
+          recovered = true;
+        }
+      }
+      if (!recovered) {
+        setEditStatus(isNetworkError(error) ? RECOVERY_MISSING_MESSAGE : error instanceof Error ? error.message : "編集に失敗しました");
+      }
     } finally {
       setEditLoading(false);
     }
-  }, [editAspectRatio, editFile, editModel, editOutputCount, editPrompt, editResolution, getAuthToken, loadHistory]);
+  }, [beginHistoryWatch, editAspectRatio, editFile, editModel, editOutputCount, editPrompt, editResolution, getAuthToken, loadCredits, loadHistory]);
 
   const resetEdit = useCallback(() => {
     setEditFile(null);
@@ -1270,11 +1373,37 @@ export default function Home() {
     setEditStatus("");
   }, []);
 
+  const recoverFaceswap = useCallback(async (
+    error: unknown,
+    watch: { startedAt: number; knownIds: Set<string> | null },
+    historyPrompt: string
+  ) => {
+    if (!isNetworkError(error)) return false;
+    setFaceswapStatus(RECOVERY_CHECKING_MESSAGE);
+    const found = await waitForRecoveredHistory({
+      getToken: getAuthToken,
+      startedAt: watch.startedAt,
+      knownIds: watch.knownIds,
+      mediaType: "image",
+      promptEquals: historyPrompt,
+      expectedCount: 1,
+      timeoutMs: 5 * 60 * 1000,
+    });
+    if (!found[0]) return false;
+    setFaceswapResult(found[0].generated_image_url);
+    setFaceswapStatus("通信が途切れましたが、生成結果を履歴から取得しました。");
+    void loadHistory();
+    void loadCredits();
+    scrollIntoViewById("faceswap-result-anchor");
+    return true;
+  }, [getAuthToken, loadCredits, loadHistory]);
+
   const submitFaceswap = useCallback(async () => {
     if (!faceFile || !targetFile) return;
     setFaceswapLoading(true);
     setFaceswapStatus("画像をアップロード中...");
     setFaceswapResult(null);
+    const watch = await beginHistoryWatch();
     try {
       const token = await getAuthToken();
       const formData = new FormData();
@@ -1291,17 +1420,21 @@ export default function Home() {
       if (data.credits != null) setCredits(data.credits);
       void loadHistory();
     } catch (error) {
-      setFaceswapStatus(error instanceof Error ? error.message : "エラーが発生しました");
+      const recovered = await recoverFaceswap(error, watch, "顔ハメ編集");
+      if (!recovered) {
+        setFaceswapStatus(isNetworkError(error) ? RECOVERY_MISSING_MESSAGE : error instanceof Error ? error.message : "エラーが発生しました");
+      }
     } finally {
       setFaceswapLoading(false);
     }
-  }, [faceFile, targetFile, getAuthToken, loadHistory]);
+  }, [beginHistoryWatch, faceFile, targetFile, getAuthToken, loadHistory, recoverFaceswap]);
 
   const runHeadSwapComposite = useCallback(async () => {
     if (!faceFile || !targetFile) return;
     setFaceswapLoading(true);
     setFaceswapStatus(faceswapAiModel === "flux" ? "FLUX.1 Kontext で頭部を合成中..." : "頭部を合成中...");
     setFaceswapResult(null);
+    const watch = await beginHistoryWatch();
     try {
       const token = await getAuthToken();
       const formData = new FormData();
@@ -1321,11 +1454,14 @@ export default function Home() {
       if (data.credits != null) setCredits(data.credits);
       void loadHistory();
     } catch (error) {
-      setFaceswapStatus(error instanceof Error ? error.message : "エラーが発生しました");
+      const recovered = await recoverFaceswap(error, watch, "画像編集: " + HEAD_SWAP_PROMPT);
+      if (!recovered) {
+        setFaceswapStatus(isNetworkError(error) ? RECOVERY_MISSING_MESSAGE : error instanceof Error ? error.message : "エラーが発生しました");
+      }
     } finally {
       setFaceswapLoading(false);
     }
-  }, [faceFile, targetFile, faceswapAiModel, getAuthToken, loadHistory]);
+  }, [beginHistoryWatch, faceFile, targetFile, faceswapAiModel, getAuthToken, loadHistory, recoverFaceswap]);
 
   const resetFaceswap = useCallback(() => {
     setFaceFile(null);
@@ -1368,6 +1504,7 @@ export default function Home() {
     setAnalyzeGenLoading(true);
     setAnalyzeStatus("画像を編集中...");
     setAnalyzeResult(null);
+    const watch = await beginHistoryWatch();
     try {
       const token = await getAuthToken();
       const formData = new FormData();
@@ -1383,11 +1520,34 @@ export default function Home() {
       if (data.credits != null) setCredits(data.credits);
       void loadHistory();
     } catch (error) {
-      setAnalyzeStatus(error instanceof Error ? error.message : "エラーが発生しました");
+      let recovered = false;
+      if (isNetworkError(error)) {
+        setAnalyzeStatus(RECOVERY_CHECKING_MESSAGE);
+        const found = await waitForRecoveredHistory({
+          getToken: getAuthToken,
+          startedAt: watch.startedAt,
+          knownIds: watch.knownIds,
+          mediaType: "image",
+          promptEquals: "画像編集: " + effectivePrompt,
+          expectedCount: 1,
+          timeoutMs: 5 * 60 * 1000,
+        });
+        if (found[0]) {
+          setAnalyzeResult(found[0].generated_image_url);
+          setAnalyzeStatus("通信が途切れましたが、生成結果を履歴から取得しました。");
+          void loadHistory();
+          void loadCredits();
+          scrollIntoViewById("analyze-result-anchor");
+          recovered = true;
+        }
+      }
+      if (!recovered) {
+        setAnalyzeStatus(isNetworkError(error) ? RECOVERY_MISSING_MESSAGE : error instanceof Error ? error.message : "エラーが発生しました");
+      }
     } finally {
       setAnalyzeGenLoading(false);
     }
-  }, [analyzePromptJa, analyzePrompt, analyzeFile, getAuthToken, loadHistory]);
+  }, [analyzePromptJa, analyzePrompt, analyzeFile, beginHistoryWatch, getAuthToken, loadCredits, loadHistory]);
 
   const useResultForFurtherEdit = useCallback(async () => {
     if (!analyzeResult) return;
@@ -1511,6 +1671,7 @@ export default function Home() {
     setVideoStitchStatus("");
     videoPollErrorCountRef.current = 0;
     videoPollErrorCountRef2.current = 0;
+    const watch = await beginHistoryWatch();
 
     const asyncVariant = ASYNC_VIDEO_VARIANTS[videoModel];
     if (asyncVariant) {
@@ -1566,7 +1727,36 @@ export default function Home() {
         void loadHistory();
         setVideoStatus("完成！");
       } catch (error) {
-        setVideoStatus(error instanceof Error ? error.message : "エラーが発生しました");
+        let recovered = false;
+        const rawMessage = error instanceof Error ? error.message : "";
+        if (isNetworkError(error) && !rawMessage.includes("アップロード")) {
+          setVideoStatus(RECOVERY_CHECKING_MESSAGE);
+          const found = await waitForRecoveredHistory({
+            getToken: getAuthToken,
+            startedAt: watch.startedAt,
+            knownIds: watch.knownIds,
+            mediaType: "video",
+            promptEquals: label + "動画: " + videoPrompt,
+            expectedCount: 1,
+            timeoutMs: 8 * 60 * 1000,
+          });
+          if (found[0]) {
+            setVideoResult(found[0].generated_image_url);
+            setVideoResultSeed(typeof found[0].seed === "number" ? found[0].seed : null);
+            setVideoResultParams(found[0].video_params && typeof found[0].video_params === "object" ? found[0].video_params as VideoHistoryParams : null);
+            lastSavedVideoResultRef.current = found[0].generated_image_url;
+            setVideoStatus("通信が途切れましたが、生成結果を履歴から取得しました。");
+            void loadHistory();
+            void loadCredits();
+            scrollIntoViewById("video-result-anchor");
+            recovered = true;
+          }
+        }
+        if (!recovered) {
+          setVideoStatus(isNetworkError(error)
+            ? (rawMessage.includes("アップロード") ? "通信が途切れました。参照ファイルのアップロードに失敗したので、もう一度お試しください。" : RECOVERY_MISSING_MESSAGE)
+            : error instanceof Error ? error.message : "エラーが発生しました");
+        }
       } finally {
         setVideoLoading(false);
       }
@@ -1604,10 +1794,47 @@ export default function Home() {
         setVideoStatus("生成キューに追加しました。しばらくお待ちください...");
       }
     } catch (error) {
+      // 投入自体は受理されていて応答だけ届かなかった場合、requestId が分からないので履歴から拾えるか確認する
+      // （履歴は状態確認のときに保存されるため、見つからないこともある）
+      if (isNetworkError(error)) {
+        setVideoStatus(RECOVERY_CHECKING_MESSAGE);
+        const expected = videoStitchMode && videoModel === "grok_v15" ? 2 : 1;
+        const found = await waitForRecoveredHistory({
+          getToken: getAuthToken,
+          startedAt: watch.startedAt,
+          knownIds: watch.knownIds,
+          mediaType: "video",
+          expectedCount: expected,
+          timeoutMs: 3 * 60 * 1000,
+        });
+        if (found.length > 0) {
+          if (expected === 2 && found.length >= 2) {
+            setVideoStitchPart1(found[0].generated_image_url);
+            setVideoStitchPart2(found[1].generated_image_url);
+            setVideoStitchStatus("both_done");
+          } else if (expected === 2) {
+            setVideoStitchPart1(found[0].generated_image_url);
+            setVideoStitchStatus("part1_done");
+            setVideoStatus("通信が途切れました。1本は履歴から取得しました。もう1本は履歴タブで確認してね。");
+          } else {
+            setVideoResult(found[0].generated_image_url);
+            lastSavedVideoResultRef.current = found[0].generated_image_url;
+            setVideoStatus("通信が途切れましたが、生成結果を履歴から取得しました。");
+          }
+          void loadHistory();
+          void loadCredits();
+          scrollIntoViewById(expected === 2 ? "video-stitch-anchor" : "video-result-anchor");
+          setVideoLoading(false);
+          return;
+        }
+        setVideoStatus("通信が途切れました。動画の生成が続いている場合は、少し待ってから履歴タブを確認してね。");
+        setVideoLoading(false);
+        return;
+      }
       setVideoStatus(error instanceof Error ? error.message : "エラーが発生しました");
       setVideoLoading(false);
     }
-  }, [videoDuration, videoFile, videoExtraImages, videoRefVideos, videoRefAudios, videoImageMode, videoEndImage, videoAudioEnabled, videoPromptExpansion, videoSeedFixed, videoSeedText, videoModel, videoPrompt, videoResolution, videoStitchMode, getAuthToken, loadHistory]);
+  }, [beginHistoryWatch, videoDuration, videoFile, videoExtraImages, videoRefVideos, videoRefAudios, videoImageMode, videoEndImage, videoAudioEnabled, videoPromptExpansion, videoSeedFixed, videoSeedText, videoModel, videoPrompt, videoResolution, videoStitchMode, getAuthToken, loadHistory]);
 
   useEffect(() => {
     const onExpired = () => setSessionExpired(true);
@@ -1683,8 +1910,14 @@ export default function Home() {
           );
         }
       } catch (error) {
+        if (isNetworkError(error)) {
+          // スマホで画面を閉じたりアプリを切り替えたりすると状態確認の通信だけ失敗することがある。
+          // 生成はサーバー側で続いているので、あきらめずに確認を続ける
+          setVideoStatus(RECOVERY_CHECKING_MESSAGE);
+          return;
+        }
         videoPollErrorCountRef.current += 1;
-        if (videoPollErrorCountRef.current >= 2) {
+        if (videoPollErrorCountRef.current >= 6) {
           clearInterval(videoPollRef.current!);
           setVideoRequestId(null);
           setVideoLoading(false);
@@ -1694,7 +1927,17 @@ export default function Home() {
     };
     void pollVideoStatus();
     videoPollRef.current = setInterval(() => void pollVideoStatus(), 5000);
-    return () => { if (videoPollRef.current) clearInterval(videoPollRef.current); };
+    // 画面に戻ったとき・通信が戻ったときは、すぐ状態を確認する
+    const onResume = () => { if (document.visibilityState === "visible") void pollVideoStatus(); };
+    document.addEventListener("visibilitychange", onResume);
+    window.addEventListener("pageshow", onResume);
+    window.addEventListener("online", onResume);
+    return () => {
+      if (videoPollRef.current) clearInterval(videoPollRef.current);
+      document.removeEventListener("visibilitychange", onResume);
+      window.removeEventListener("pageshow", onResume);
+      window.removeEventListener("online", onResume);
+    };
   }, [videoDuration, videoModel, videoPrompt, videoRequestId, videoResolution, loadHistory, getAuthToken]);
 
   // stitch 2本目ポーリング
@@ -1734,8 +1977,12 @@ export default function Home() {
           );
         }
       } catch (error) {
+        if (isNetworkError(error)) {
+          setVideoStatus(RECOVERY_CHECKING_MESSAGE);
+          return;
+        }
         videoPollErrorCountRef2.current += 1;
-        if (videoPollErrorCountRef2.current >= 2) {
+        if (videoPollErrorCountRef2.current >= 6) {
           clearInterval(videoPollRef2.current!);
           setVideoRequestId2(null);
           setVideoLoading(false);
@@ -1745,7 +1992,16 @@ export default function Home() {
     };
     void pollVideo2();
     videoPollRef2.current = setInterval(() => void pollVideo2(), 5000);
-    return () => { if (videoPollRef2.current) clearInterval(videoPollRef2.current); };
+    const onResume2 = () => { if (document.visibilityState === "visible") void pollVideo2(); };
+    document.addEventListener("visibilitychange", onResume2);
+    window.addEventListener("pageshow", onResume2);
+    window.addEventListener("online", onResume2);
+    return () => {
+      if (videoPollRef2.current) clearInterval(videoPollRef2.current);
+      document.removeEventListener("visibilitychange", onResume2);
+      window.removeEventListener("pageshow", onResume2);
+      window.removeEventListener("online", onResume2);
+    };
   }, [videoDuration, videoModel, videoPrompt, videoRequestId2, videoResolution, getAuthToken]);
 
   // stitch: 両方完了したらloadingを解除
@@ -2294,7 +2550,7 @@ export default function Home() {
                 )}
 
                 {bgResult ? (
-                  <div style={{ marginTop: 20 }}>
+                  <div id="bg-result-anchor" style={{ marginTop: 20, scrollMarginTop: 64 }}>
                     <div style={{ ...sectionLabelStyle, marginBottom: 10 }}>生成後</div>
                     <div style={{ borderRadius: 10, overflow: "hidden", background: "#000", border: "1px solid rgba(255,255,255,0.08)" }}>
                       <img src={bgResult} alt="生成後" style={{ width: "100%", maxHeight: 460, objectFit: "contain", display: "block" }} />
@@ -2613,7 +2869,7 @@ export default function Home() {
 
               {/* 編集結果 */}
               {analyzeResult && (
-                <div style={panelStyle}>
+                <div id="analyze-result-anchor" style={{ ...panelStyle, scrollMarginTop: 64 }}>
                   <div style={{ ...sectionLabelStyle, marginBottom: 10 }}>編集結果</div>
                   <div style={{ borderRadius: 10, overflow: "hidden", background: "#000", border: "1px solid rgba(255,255,255,0.08)" }}>
                     <img src={analyzeResult} alt="編集結果" style={{ width: "100%", objectFit: "contain", display: "block" }} />
@@ -3727,7 +3983,7 @@ export default function Home() {
                 )}
 
                 {editResult ? (
-                  <div style={{ marginTop: 20 }}>
+                  <div id="edit-result-anchor" style={{ marginTop: 20, scrollMarginTop: 64 }}>
                     <div style={{ ...sectionLabelStyle, marginBottom: 10 }}>編集後</div>
                     <div style={{ borderRadius: 10, overflow: "hidden", background: "#000", border: "1px solid rgba(255,255,255,0.08)" }}>
                       <img src={editResult} alt="編集後" style={{ width: "100%", maxHeight: 460, objectFit: "contain", display: "block" }} />
@@ -4133,7 +4389,7 @@ export default function Home() {
 
                 {/* 結果 */}
                 {faceswapResult && (
-                  <div style={panelStyle}>
+                  <div id="faceswap-result-anchor" style={{ ...panelStyle, scrollMarginTop: 64 }}>
                     <div style={{ ...sectionLabelStyle, marginBottom: 10 }}>合成結果</div>
                     <div style={{ borderRadius: 10, overflow: "hidden", background: "#000", border: "1px solid rgba(255,255,255,0.08)" }}>
                       <img src={faceswapResult} alt="合成結果" style={{ width: "100%", objectFit: "contain", display: "block" }} />
@@ -4358,7 +4614,7 @@ export default function Home() {
                 )}
 
                 {videoResult && (
-                  <div style={{ marginTop: 20 }}>
+                  <div id="video-result-anchor" style={{ marginTop: 20, scrollMarginTop: 64 }}>
                     <div style={{ ...sectionLabelStyle, marginBottom: 10 }}>生成された動画</div>
                     <video
                       src={videoResult}
@@ -4406,7 +4662,7 @@ export default function Home() {
 
                 {/* stitch 30秒プレーヤー */}
                 {(videoStitchPart1 || videoStitchPart2) && (
-                  <div style={{ marginTop: 20 }}>
+                  <div id="video-stitch-anchor" style={{ marginTop: 20, scrollMarginTop: 64 }}>
                     <div style={{ ...sectionLabelStyle, marginBottom: 10 }}>
                       30秒動画（{videoStitchPart1 && videoStitchPart2 ? "2本完成" : videoStitchPart1 ? "1本目完成・2本目生成中" : "2本目完成・1本目生成中"}）
                     </div>
