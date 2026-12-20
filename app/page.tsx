@@ -1973,7 +1973,23 @@ export default function Home() {
           .lumiveil-app .main-content [style*="font-size:11px"],
           .lumiveil-app .main-content [style*="font-size:12px"],
           .lumiveil-app .main-content .text-xs { font-size: 13px !important; }
+          /* 上の「13px 以上」ルールが入力欄（font-size: 12px 指定）にも当たり、iOS のフォーカス時ズーム防止の 16px を
+             上書きして 13px になっていた。入力欄にフォーカスすると画面が拡大されたまま戻り、横幅が合わなくなるため、
+             入力欄だけは 16px を優先する（詳細度を上げて後に書く） */
+          .lumiveil-app.lumiveil-app .main-content input,
+          .lumiveil-app.lumiveil-app .main-content textarea,
+          .lumiveil-app.lumiveil-app .main-content select,
+          .lumiveil-app.lumiveil-app input,
+          .lumiveil-app.lumiveil-app textarea,
+          .lumiveil-app.lumiveil-app select { font-size: 16px !important; }
         }
+        /* 横はみ出し防止の共通ガード（PC 表示には影響しない） */
+        .lumiveil-app { width: 100%; max-width: 100%; }
+        .lumiveil-app .main-content { min-width: 0; max-width: 100%; }
+        .lumiveil-app .layout-grid { min-width: 0; max-width: 100%; }
+        .lumiveil-app .layout-grid > * { min-width: 0; max-width: 100%; }
+        .lumiveil-app img, .lumiveil-app video, .lumiveil-app canvas { max-width: 100%; }
+        .lumiveil-app textarea, .lumiveil-app input, .lumiveil-app select { max-width: 100%; }
         .mobile-tabbar button { -webkit-tap-highlight-color: transparent; }
         @keyframes lumiveil-sheet-up {
           from { transform: translateY(100%); }
