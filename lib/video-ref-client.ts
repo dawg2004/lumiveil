@@ -1,4 +1,6 @@
-// ブラウザ専用: 動画生成の参照画像・参照動画を Supabase Storage へ直接アップロードする。
+// ブラウザ専用: 動画生成の参照画像・参照動画・参照音声をストレージへ直接アップロードする。
+// サーバー（/api/siray-video/upload-url）が R2 用の署名付き PUT URL を返したら R2 へ PUT し、
+// それ以外（R2 未設定）は従来どおり Supabase Storage の署名付き URL へアップロードする。
 // （API ルートの本文 約 4.5MB 制限を避けるため。署名付き URL は /api/siray-video/upload-url が発行する）
 import { createClient } from "@/lib/supabase";
 import { prepareImageForUpload } from "@/lib/prepare-upload-image";
@@ -48,8 +50,27 @@ export async function uploadRefFile(inputFile: File, kind: RefKind, authToken: s
     body: JSON.stringify({ kind, contentType, size: file.size }),
   });
   const data = await res.json().catch(() => ({} as Record<string, unknown>));
-  if (!res.ok || !data.token || !data.path || !data.publicUrl) {
+  if (!res.ok || !data.path || !data.publicUrl) {
     throw new Error(typeof data.error === "string" ? data.error : "アップロードの準備に失敗しました（" + res.status + "）");
+  }
+  if (data.provider === "r2" || (typeof data.uploadUrl === "string" && data.uploadUrl)) {
+    if (typeof data.uploadUrl !== "string" || !data.uploadUrl) {
+      throw new Error("アップロードの準備に失敗しました（URL なし）");
+    }
+    // 署名に Content-Type が含まれているので、サーバーが指定した Content-Type をそのまま送る
+    const signedHeaders = (data.headers && typeof data.headers === "object" ? data.headers : {}) as Record<string, string>;
+    const put = await fetch(data.uploadUrl, {
+      method: "PUT",
+      headers: { ...signedHeaders, "Content-Type": signedHeaders["Content-Type"] || contentType },
+      body: file,
+    });
+    if (!put.ok) {
+      throw new Error("「" + inputFile.name + "」のアップロードに失敗しました（" + put.status + "）");
+    }
+    return String(data.publicUrl);
+  }
+  if (!data.token) {
+    throw new Error("アップロードの準備に失敗しました（トークンなし）");
   }
   const { error } = await createClient()
     .storage.from(REF_BUCKET)
