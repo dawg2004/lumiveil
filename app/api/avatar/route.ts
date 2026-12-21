@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import { evaluateTabAccess, getRequestIp } from "@/lib/access-control";
+import { uploadFileToStoragePath } from "@/lib/upload-to-storage";
 
 function getAdminClient() {
   return createClient(
@@ -50,11 +51,13 @@ export async function POST(req: NextRequest) {
       const file = files[i];
       const buffer = await file.arrayBuffer();
       const fileName = `avatars/${user.id}/temp/${Date.now()}_${i}.jpg`;
-      const { error: uploadError } = await getAdminClient().storage
-        .from("cast-photos").upload(fileName, buffer, { contentType: file.type });
-      if (!uploadError) {
-        const { data: { publicUrl } } = getAdminClient().storage.from("cast-photos").getPublicUrl(fileName);
+      // R2 設定時は R2 の cast-photos/avatars/... に、未設定なら従来の Supabase バケット cast-photos に保存する。
+      // 失敗した写真は従来どおり飛ばす。
+      try {
+        const publicUrl = await uploadFileToStoragePath(fileName, buffer, file.type || "image/jpeg", "cast-photos", "cast-photos");
         uploadedUrls.push(publicUrl);
+      } catch (uploadError) {
+        console.error("Avatar photo upload failed:", uploadError instanceof Error ? uploadError.message : String(uploadError));
       }
     }
 

@@ -27,18 +27,19 @@ import {
   MAX_REF_AUDIO_TOTAL_SEC,
   WAN_INPUT_VIDEO_PLUS_OUTPUT_MAX_SEC,
   REF_DURATION_TOLERANCE_SEC,
-  REF_BUCKET,
   isOwnRefUrl,
   refExtension,
   refPublicPrefix,
-  refStoragePath,
+  refR2PublicPrefix,
 } from "@/lib/video-ref";
+import { r2PublicBase } from "@/lib/r2";
+import { deleteStoredFilesByUrl } from "@/lib/storage-delete";
 
 // Siray（siray.ai）の動画生成。Wan 3.0 ref2v Spicy（参照画像（最大10枚）・参照動画（最大5本）・参照音声（最大5つ） → 動画）。
 // imageMode=start のときは Wan 3.0 i2v Spicy（スタートフレーム画像 1 枚 + 任意のエンドフレーム画像 → 動画）に切り替える。
 //   i2v の入力: image（スタート）/ end_image（エンド・任意）/ prompt / duration 2〜30 / size 480p・720p・1080p /
 //   aspect_ratio（adaptive 可）/ audio_enable / prompt_expansion_enable / seed。参照画像の追加・参照動画・参照音声は無い。
-// 参照ファイルはブラウザから Supabase Storage へ直接アップロード済み（/api/siray-video/upload-url）で、
+// 参照ファイルはブラウザから Supabase Storage または R2 へ直接アップロード済み（/api/siray-video/upload-url）で、
 // このルートには公開 URL（imageUrls / videoUrls の JSON 配列）だけが届く。
 // POST https://api.siray.ai/v1/video/generations → task_id → GET /v1/video/generations/{task_id} をポーリング。
 export const runtime = "nodejs";
@@ -256,7 +257,11 @@ export async function POST(req: NextRequest) {
 
     // 参照画像・参照動画の URL（自分のフォルダの Storage URL のみ許可）
     const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL ?? "";
-    const prefix = refPublicPrefix(supabaseUrl, user.id);
+    // Supabase に保存された参照ファイルと、R2 に保存された参照ファイル（R2 設定時）の両方を許可する
+    const r2Base = r2PublicBase();
+    const prefix = [refPublicPrefix(supabaseUrl, user.id), ...(r2Base ? [refR2PublicPrefix(r2Base, user.id)] : [])].filter(
+      (p) => !p.startsWith("/")
+    );
     const imageUrlsParsed = parseJsonArray(formData.get("imageUrls"));
     const videoUrlsParsed = parseJsonArray(formData.get("videoUrls"));
     const videoDurationsParsed = parseJsonArray(formData.get("videoDurations"));
@@ -370,7 +375,7 @@ export async function POST(req: NextRequest) {
     const imageCount = imageUrlsIn.length + (imageUrlsIn.length === 0 && hasLegacyFile ? 1 : 0);
     if (imageCount === 0) return NextResponse.json({ error: "参照画像が必要です" }, { status: 400 });
 
-    const refPaths = [...imageUrlsIn, ...(endImageUrl ? [endImageUrl] : []), ...videoUrls, ...audioUrls].map(refStoragePath).filter((p): p is string => Boolean(p));
+    const refUrls = [...imageUrlsIn, ...(endImageUrl ? [endImageUrl] : []), ...videoUrls, ...audioUrls];
     try {
       // 実費に連動したクレジット（解像度・秒数・参照動画の秒数で変わる）。アップロード・生成の前に残高を確認する。
       const costInfo: GenerationCostInfo = {
@@ -445,8 +450,9 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ url, credits, seed, video_params: videoParams });
     } finally {
       // 参照ファイルは生成が終わったら（成功・失敗とも）ストレージから消す（失敗しても無視）
-      if (refPaths.length > 0) {
-        await createAdminSupabaseClient().storage.from(REF_BUCKET).remove(refPaths).catch(() => undefined);
+      if (refUrls.length > 0) {
+        // URL が R2 由来なら R2、Supabase 由来なら Supabase から消す
+        await deleteStoredFilesByUrl(refUrls).catch(() => undefined);
       }
     }
   } catch (error) {

@@ -1,5 +1,6 @@
 import { createClient } from "@supabase/supabase-js";
 import { randomUUID } from "crypto";
+import { isR2Configured, uploadToR2 } from "@/lib/r2";
 
 const BUCKET = "generated-images";
 
@@ -28,6 +29,12 @@ async function uploadBlobToStorage(
   const ext = extensionForContentType(contentType, kind);
   const folder = kind === "video" ? "videos" : "images";
   const path = `${folder}/${randomUUID()}.${ext}`;
+
+  // R2 の環境変数がそろっていれば R2 に保存する。未設定なら従来どおり Supabase Storage。
+  if (isR2Configured()) {
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    return uploadToR2(path, bytes, contentType);
+  }
 
   const { error } = await getAdminClient()
     .storage
@@ -70,4 +77,27 @@ export async function uploadBufferToStorage(
 ): Promise<string> {
   const blob = new Blob([new Uint8Array(buffer)], { type: contentType });
   return uploadBlobToStorage(blob, contentType, kind);
+}
+
+/**
+ * サーバー側で受け取ったファイルを、指定したパスに保存して公開 URL を返す（アバター写真など）。
+ * R2 設定時は R2 の keyPrefix/path、未設定なら Supabase の bucket/path に保存する。
+ */
+export async function uploadFileToStoragePath(
+  path: string,
+  body: Buffer | ArrayBuffer,
+  contentType: string,
+  supabaseBucket: string,
+  keyPrefix = ""
+): Promise<string> {
+  const buffer = Buffer.isBuffer(body) ? body : Buffer.from(body);
+  if (isR2Configured()) {
+    const key = keyPrefix ? `${keyPrefix.replace(/\/+$/, "")}/${path.replace(/^\/+/, "")}` : path;
+    return uploadToR2(key, buffer, contentType);
+  }
+  const admin = getAdminClient();
+  const { error } = await admin.storage.from(supabaseBucket).upload(path, buffer, { contentType });
+  if (error) throw new Error(`Storage upload failed: ${error.message}`);
+  const { data } = admin.storage.from(supabaseBucket).getPublicUrl(path);
+  return data.publicUrl;
 }

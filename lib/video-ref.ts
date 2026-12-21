@@ -1,7 +1,7 @@
 // 動画生成（Siray Wan 3.0 ref2v）の参照画像・参照動画・参照音声に関する共通の上限と検証。
 // クライアント（app/page.tsx / components/VideoRefPanel.tsx）とサーバー（app/api/siray-video/*）の両方から使う。
 // Vercel のサーバーレス関数はリクエスト本文が約 4.5MB までなので、参照ファイルは API 本体には載せず、
-// ブラウザから Supabase Storage へ署名付き URL で直接アップロードし、公開 URL だけをルートに渡す。
+// ブラウザから Supabase Storage（R2 設定時は Cloudflare R2）へ署名付き URL で直接アップロードし、公開 URL だけをルートに渡す。
 
 export const REF_BUCKET = "generated-images";
 /** 参照ファイルを置くフォルダ。refs/{userId}/{uuid}.{ext}。生成の終了時にサーバーが削除する。 */
@@ -118,16 +118,17 @@ export function refPublicPrefix(supabaseUrl: string, userId: string): string {
   return `${supabaseUrl.replace(/\/+$/, "")}/storage/v1/object/public/${REF_BUCKET}/${REF_FOLDER}/${userId}/`;
 }
 
-/** URL が「自分のストレージの自分のフォルダ」の中の安全なファイルか。 */
-export function isOwnRefUrl(url: unknown, prefix: string): url is string {
-  if (typeof url !== "string" || !url.startsWith(prefix)) return false;
-  const rest = url.slice(prefix.length);
+/** R2 に保存した参照ファイルの公開 URL の接頭辞（そのユーザー専用フォルダ）。 */
+export function refR2PublicPrefix(r2PublicBase: string, userId: string): string {
+  return `${r2PublicBase.replace(/\/+$/, "")}/${REF_FOLDER}/${userId}/`;
+}
+
+/** URL が「自分のストレージの自分のフォルダ」の中の安全なファイルか（接頭辞は複数指定でき、どれかに一致すればよい）。 */
+export function isOwnRefUrl(url: unknown, prefix: string | string[]): url is string {
+  if (typeof url !== "string") return false;
+  const matched = (Array.isArray(prefix) ? prefix : [prefix]).find((p) => p.length > 0 && url.startsWith(p));
+  if (!matched) return false;
+  const rest = url.slice(matched.length);
   return /^[0-9a-f-]{36}\.(jpg|png|webp|mp4|mov|mp3|wav)$/i.test(rest);
 }
 
-/** 参照URLから Storage 上のパス（refs/...）を取り出す */
-export function refStoragePath(url: string): string | null {
-  const marker = `/public/${REF_BUCKET}/`;
-  const i = url.indexOf(marker);
-  return i >= 0 ? url.slice(i + marker.length) : null;
-}
