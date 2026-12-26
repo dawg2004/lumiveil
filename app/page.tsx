@@ -356,6 +356,10 @@ export default function Home() {
   const [analyzeLoading, setAnalyzeLoading] = useState(false);
   const [analyzePrompt, setAnalyzePrompt] = useState("");
   const [analyzePromptJa, setAnalyzePromptJa] = useState("");
+  // i2i 向けプロンプト（人物特徴除外・登録キャスト向け）。Siray / Venice モデルの解析時に通常プロンプトと同時に返る。
+  const [analyzeI2iPrompt, setAnalyzeI2iPrompt] = useState("");
+  const [analyzeI2iPromptJa, setAnalyzeI2iPromptJa] = useState("");
+  const [analyzeDone, setAnalyzeDone] = useState(false);
   const [analyzeGenLoading, setAnalyzeGenLoading] = useState(false);
   const [analyzeResult, setAnalyzeResult] = useState<string | null>(null);
   const [analyzeStatus, setAnalyzeStatus] = useState("");
@@ -1696,6 +1700,9 @@ export default function Home() {
     setAnalyzeStatus("画像を解析中...");
     setAnalyzePrompt("");
     setAnalyzePromptJa("");
+    setAnalyzeI2iPrompt("");
+    setAnalyzeI2iPromptJa("");
+    setAnalyzeDone(false);
     setAnalyzeResult(null);
     try {
       const token = await getAuthToken();
@@ -1710,6 +1717,9 @@ export default function Home() {
       if (!res.ok || data.error) throw new Error(data.error ?? "解析に失敗しました");
       setAnalyzePrompt(data.prompt);
       setAnalyzePromptJa(data.promptJa ?? "");
+      setAnalyzeI2iPrompt(typeof data.i2iPrompt === "string" ? data.i2iPrompt : "");
+      setAnalyzeI2iPromptJa(typeof data.i2iPromptJa === "string" ? data.i2iPromptJa : "");
+      setAnalyzeDone(true);
       if (typeof data.remainingCredits === "number") {
         setCredits(data.remainingCredits);
       } else if (Number(data.creditsUsed ?? 0) > 0) {
@@ -1778,6 +1788,14 @@ export default function Home() {
       setAnalyzeGenLoading(false);
     }
   }, [analyzePromptJa, analyzePrompt, analyzeFile, beginHistoryWatch, getAuthToken, loadCredits, loadHistory]);
+
+  const sendI2iPromptToEdit = useCallback((text: string) => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    setEditPrompt(trimmed);
+    setEditStatus("画像解析の i2i 向けプロンプトを読み込みました。登録キャストの写真を選んで編集してください。");
+    setTab("edit");
+  }, []);
 
   const useResultForFurtherEdit = useCallback(async () => {
     if (!analyzeResult) return;
@@ -2965,7 +2983,7 @@ export default function Home() {
           {tab === "analyze" ? (
             <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
               {/* 画像アップロード */}
-              <DropZone onFile={file => { setAnalyzeFile(file); setAnalyzeSrc(URL.createObjectURL(file)); setAnalyzePrompt(""); setAnalyzePromptJa(""); setAnalyzeResult(null); setAnalyzeStatus(""); }} style={panelStyle}>
+              <DropZone onFile={file => { setAnalyzeFile(file); setAnalyzeSrc(URL.createObjectURL(file)); setAnalyzePrompt(""); setAnalyzePromptJa(""); setAnalyzeI2iPrompt(""); setAnalyzeI2iPromptJa(""); setAnalyzeDone(false); setAnalyzeResult(null); setAnalyzeStatus(""); }} style={panelStyle}>
                 <div style={sectionLabelStyle}>解析する画像</div>
                 <label style={uploadButtonStyle}>
                   画像を選択する
@@ -2980,6 +2998,9 @@ export default function Home() {
                       setAnalyzeSrc(URL.createObjectURL(file));
                       setAnalyzePrompt("");
                       setAnalyzePromptJa("");
+                      setAnalyzeI2iPrompt("");
+                      setAnalyzeI2iPromptJa("");
+                      setAnalyzeDone(false);
                       setAnalyzeResult(null);
                       setAnalyzeStatus("");
                     }}
@@ -3163,6 +3184,90 @@ export default function Home() {
                   {analyzeGenLoading ? "編集中..." : `② 画像を編集（${textToImageCredits()}クレジット）`}
                 </button>
               </div>
+
+
+              {/* i2i 向けプロンプト（人物特徴除外・登録キャスト向け） */}
+              {(analyzeDone || analyzeI2iPrompt.trim() || analyzeI2iPromptJa.trim()) && (
+                <div style={panelStyle}>
+                  <div style={{ ...sectionLabelStyle, marginBottom: 6 }}>i2i 向けプロンプト（人物特徴除外・登録キャスト向け）</div>
+                  {analyzeI2iPrompt.trim() || analyzeI2iPromptJa.trim() ? (
+                    <>
+                      <div style={{ fontSize: 11, color: "#6a6258", lineHeight: 1.6, marginBottom: 8 }}>
+                        登録キャストの写真に画像編集（i2i）で適用するためのプロンプトです。解析した画像の人物の顔立ち・髪型・髪色・肌・体型などの特徴は除外し、ポーズ・表情・服装・背景・照明・構図などを残しています。
+                      </div>
+                      {([
+                        { label: "英語（i2i 向け）", value: analyzeI2iPrompt, set: setAnalyzeI2iPrompt },
+                        { label: "日本語（i2i 向け・編集可）", value: analyzeI2iPromptJa, set: setAnalyzeI2iPromptJa },
+                      ] as const).map(item => (
+                        <div key={item.label}>
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 4, marginTop: 8 }}>
+                            <div style={{ fontSize: 11, color: "#8a7e6a" }}>{item.label}</div>
+                            <div style={{ display: "flex", gap: 4 }}>
+                              <CopyPromptButton
+                                text={item.value}
+                                style={{ ...smallButtonStyle, fontSize: 10, padding: "2px 8px", opacity: item.value.trim() ? 1 : 0.5 }}
+                              />
+                              <button
+                                type="button"
+                                disabled={!item.value.trim()}
+                                onClick={() => sendI2iPromptToEdit(item.value)}
+                                style={{ ...smallButtonStyle, fontSize: 10, padding: "2px 8px", background: "#4a3a28", color: "#f5f0e8", opacity: item.value.trim() ? 1 : 0.5, cursor: item.value.trim() ? "pointer" : "not-allowed" }}
+                              >
+                                ✏ 画像編集へ送る
+                              </button>
+                            </div>
+                          </div>
+                          <textarea
+                            value={item.value}
+                            onChange={e => item.set(e.target.value)}
+                            placeholder="i2i 向けプロンプト"
+                            rows={4}
+                            style={{
+                              width: "100%",
+                              background: "rgba(0,0,0,0.15)",
+                              border: "1px solid rgba(255,255,255,0.12)",
+                              borderRadius: 8,
+                              color: "#f5f0e8",
+                              fontSize: 12,
+                              padding: "10px 12px",
+                              resize: "vertical",
+                              fontFamily: "inherit",
+                              lineHeight: 1.6,
+                              boxSizing: "border-box",
+                            }}
+                          />
+                        </div>
+                      ))}
+                      <FavoritesPanel
+                        currentPrompt={analyzeI2iPromptJa || analyzeI2iPrompt}
+                        panelId="analyze-i2i"
+                        kind="image"
+                        favorites={promptFavorites}
+                        openFor={favoritesOpenFor}
+                        onToggle={id => setFavoritesOpenFor(prev => prev === id ? null : id)}
+                        onClose={() => setFavoritesOpenFor(null)}
+                        onAdd={addFavorite}
+                        onRemove={removeFavorite}
+                        onMove={moveFavorite}
+                        onImported={loadFavorites}
+                        onSelect={p => setAnalyzeI2iPromptJa(p)}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => sendI2iPromptToEdit(analyzeI2iPromptJa.trim() || analyzeI2iPrompt)}
+                        disabled={!(analyzeI2iPromptJa.trim() || analyzeI2iPrompt.trim())}
+                        style={{ ...actionButtonStyle, width: "100%", marginTop: 12 }}
+                      >
+                        ✏ 画像編集（i2i）で使う（登録キャストの写真に適用）
+                      </button>
+                    </>
+                  ) : (
+                    <div style={{ fontSize: 11, color: "#8a7e6a", lineHeight: 1.6 }}>
+                      i2i 向けプロンプトは Siray / Venice モデルで自動生成されます
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* 編集結果 */}
               {analyzeResult && (
