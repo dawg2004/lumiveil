@@ -43,15 +43,23 @@ type Classified =
 
 /** そのユーザーの全行を新しい順に取得して種類を判定する */
 async function loadAll(client: Client, userId: string): Promise<Classified[]> {
-  const { data, error } = await client
-    .from("prompt_favorites")
-    .select("id, prompt, created_at")
-    .eq("user_id", userId)
-    .order("created_at", { ascending: false })
-    .limit(1000);
-  if (error) throw new Error(error.message);
+  // 履歴アイテムの★お気に入り行も同じテーブルにあるので、1000件ずつ最後まで読む
+  const data: Row[] = [];
+  const pageSize = 1000;
+  for (let from = 0; from < 50000; from += pageSize) {
+    const { data: page, error } = await client
+      .from("prompt_favorites")
+      .select("id, prompt, created_at")
+      .eq("user_id", userId)
+      .order("created_at", { ascending: false })
+      .range(from, from + pageSize - 1);
+    if (error) throw new Error(error.message);
+    const rows = (page ?? []) as Row[];
+    data.push(...rows);
+    if (rows.length < pageSize) break;
+  }
   const out: Classified[] = [];
-  for (const r of (data ?? []) as Row[]) {
+  for (const r of data) {
     const d = decodeFavorite(r.prompt);
     if (!d) continue;
     if (d.type === "prompt") out.push({ id: r.id, created_at: r.created_at, type: "prompt", kind: d.kind, text: d.text });
@@ -125,6 +133,9 @@ export async function POST(req: NextRequest) {
     const { prompt } = body ?? {};
     const trimmed = typeof prompt === "string" ? prompt.trim() : "";
     if (!trimmed) return NextResponse.json({ error: "prompt が必要です" }, { status: 400 });
+    if (trimmed.startsWith("__history_fav__:")) {
+      return NextResponse.json({ error: "この内容は保存できません" }, { status: 400 });
+    }
     const decoded = decodeFavorite(trimmed);
     const inferred: FavoriteKind = decoded && decoded.type === "prompt" ? decoded.kind : "image";
     const kind = toKind(body?.kind) ?? inferred;

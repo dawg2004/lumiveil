@@ -3,7 +3,7 @@
 import { detectFaceRegions, type FacePoint, type FaceRegions } from "@/lib/faceDetector";
 import { TOPUP_PACKS, type TopupPackId } from "@/lib/credit-packs";
 import { createClient } from "@/lib/supabase";
-import { type CSSProperties, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { type CSSProperties, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { GATED_TABS } from "@/lib/access-control";
 import { fetchImageAsFile, saveFileAs, saveFilesAll } from "@/lib/save-file";
 import {
@@ -49,7 +49,7 @@ import {
   waitForRecoveredHistory,
 } from "@/lib/generation-recovery";
 import { VideoFrameModePanel, type VideoImageMode } from "@/components/VideoFrameModePanel";
-import { CastPhotoPicker } from "@/components/CastPhotoPicker";
+import { CastPhotoPicker, type FavoritePickerItem } from "@/components/CastPhotoPicker";
 import { prepareImageForUpload } from "@/lib/prepare-upload-image";
 import { MAX_REF_IMAGES, MAX_REF_VIDEOS, MAX_REF_AUDIOS, validateRefFile, WAN_MIN_DURATION, WAN_MAX_DURATION, WAN_INPUT_VIDEO_PLUS_OUTPUT_MAX_SEC, REF_DURATION_TOLERANCE_SEC } from "@/lib/video-ref";
 import { formatVideoHistoryParams, type VideoHistoryParams } from "@/lib/video-history-settings";
@@ -112,7 +112,12 @@ function castPhotosOf(avatar: RegisteredAvatar): string[] {
   return avatar.face_image_url ? [avatar.face_image_url] : [];
 }
 
-type CastPickerTarget = "edit" | "edit-ref" | "video" | "video-end" | "video-ref" | "faceswap-face" | "faceswap-body";
+type CastPickerTarget =
+  | "edit" | "edit-ref" | "video" | "video-end" | "video-ref" | "video-ref-video"
+  | "faceswap-face" | "faceswap-body"
+  | "generate" | "generate-bg" | "analyze" | "mosaic"
+  | "avatar" | "avatar-add"
+  | "step-source" | "step-bg";
 // 画像編集タブで元画像に追加できるリファレンス写真の最大枚数
 const MAX_EDIT_REF_PHOTOS = 3;
 type AnalyzeHistoryResult = {
@@ -126,10 +131,11 @@ type AnalyzeHistoryResult = {
   i2i_prompt_ja: string;
 };
 
-type HistoryMediaFilter = "all" | "image" | "video" | "analyze";
+type HistoryMediaFilter = "all" | "favorite" | "image" | "video" | "analyze";
 
 const HISTORY_MEDIA_FILTERS: Array<{ id: HistoryMediaFilter; label: string }> = [
   { id: "all", label: "すべて" },
+  { id: "favorite", label: "★ お気に入り" },
   { id: "image", label: "画像" },
   { id: "video", label: "動画" },
   { id: "analyze", label: "AI解析" },
@@ -147,6 +153,8 @@ type GenerationHistoryItem = {
   prompt: string | null;
   generated_image_url: string;
   media_type?: "image" | "video" | "analyze";
+  /** この履歴アイテム自体が★お気に入りか */
+  is_favorite?: boolean;
   credits_used: number | null;
   created_at: string;
   /** AI解析の結果（media_type === "analyze" のとき） */
@@ -241,13 +249,32 @@ async function imageUrlToFile(url: string, name: string, authToken?: string | nu
       response = null;
     }
   }
+  if ((!response || !response.ok) && authToken) {
+    // 登録キャストの写真でなければ、自分の生成履歴のファイルとしてサーバー経由で取得する
+    try {
+      response = await fetch("/api/history/media-file?url=" + encodeURIComponent(url), {
+        headers: { Authorization: "Bearer " + authToken },
+      });
+    } catch {
+      response = null;
+    }
+  }
   if (!response || !response.ok) {
-    throw new Error("キャスト画像を読み込めませんでした");
+    throw new Error("画像を読み込めませんでした");
   }
 
   const blob = await response.blob();
-  const extension = blob.type.includes("png") ? "png" : blob.type.includes("webp") ? "webp" : "jpg";
-  return new File([blob], `${name || "cast"}.${extension}`, { type: blob.type || "image/jpeg" });
+  const type = blob.type || "";
+  const extension =
+    type.includes("png") ? "png" :
+    type.includes("webp") ? "webp" :
+    type.includes("gif") ? "gif" :
+    type.includes("quicktime") ? "mov" :
+    type.includes("webm") ? "webm" :
+    type.startsWith("video/") ? "mp4" :
+    "jpg";
+  const fallbackType = extension === "mp4" ? "video/mp4" : extension === "mov" ? "video/quicktime" : extension === "webm" ? "video/webm" : "image/jpeg";
+  return new File([blob], `${name || "cast"}.${extension}`, { type: type || fallbackType });
 }
 
 function findBlockedMatches(prompt: string, keywords: Array<{ keyword: string; reason: string | null }>) {
@@ -496,6 +523,16 @@ export default function Home() {
   const [historyPage, setHistoryPage] = useState(1);
   const [historyTotal, setHistoryTotal] = useState(0);
   const [historyMediaFilter, setHistoryMediaFilter] = useState<HistoryMediaFilter>("all");
+  // ★ お気に入りにした履歴（ページをまたいで全件）。選択シートと履歴の「★ お気に入り」絞り込みで使う
+  const [favoriteHistoryItems, setFavoriteHistoryItems] = useState<GenerationHistoryItem[]>([]);
+  const [favoriteHistoryLoading, setFavoriteHistoryLoading] = useState(false);
+  const [historyFavoriteBusyId, setHistoryFavoriteBusyId] = useState<string | null>(null);
+  // ステップ生成の入力欄へ、選択シートから渡す画像
+  const [stepPicked, setStepPicked] = useState<{ slot: "source" | "background"; file: File; nonce: number } | null>(null);
+  // 動画生成の参照動画へ、選択シートから渡す動画
+  const [videoPickedRefVideos, setVideoPickedRefVideos] = useState<{ files: File[]; nonce: number } | null>(null);
+  // キャスト一覧の「写真を追加」対象
+  const [avatarAddTargetId, setAvatarAddTargetId] = useState<string | null>(null);
   const HISTORY_PAGE_SIZE = 500;
   const [userEmail, setUserEmail] = useState("");
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -960,6 +997,75 @@ export default function Home() {
     }
   }, [getAuthToken]);
 
+  const loadFavoriteHistory = useCallback(async () => {
+    setFavoriteHistoryLoading(true);
+    try {
+      const token = await getAuthToken();
+      if (!token) {
+        setFavoriteHistoryItems([]);
+        return;
+      }
+      const res = await fetch("/api/history?favorites=1", {
+        headers: { Authorization: `Bearer ${token}` },
+        cache: "no-store",
+      });
+      const data = await parseJsonResponse(res);
+      if (!res.ok || data.error) return;
+      const items = (data.history ?? []) as GenerationHistoryItem[];
+      setFavoriteHistoryItems(items.map(item => ({ ...item, is_favorite: true })));
+      const favIds = new Set(items.map(item => item.id));
+      setHistoryItems(current => current.map(item => ({ ...item, is_favorite: favIds.has(item.id) })));
+    } catch {
+      // お気に入りの読み込み失敗は画面を止めない
+    } finally {
+      setFavoriteHistoryLoading(false);
+    }
+  }, [getAuthToken]);
+
+  useEffect(() => {
+    void loadFavoriteHistory();
+  }, [loadFavoriteHistory]);
+
+  const toggleHistoryFavorite = useCallback(async (item: GenerationHistoryItem) => {
+    if (historyFavoriteBusyId) return;
+    const next = !item.is_favorite;
+    setHistoryFavoriteBusyId(item.id);
+    const apply = (value: boolean) => {
+      setHistoryItems(current => current.map(h => h.id === item.id ? { ...h, is_favorite: value } : h));
+      setFavoriteHistoryItems(current => {
+        if (!value) return current.filter(h => h.id !== item.id);
+        if (current.some(h => h.id === item.id)) return current;
+        return [{ ...item, is_favorite: true }, ...current];
+      });
+    };
+    apply(next);
+    try {
+      const token = await getAuthToken();
+      if (!token) throw new Error("ログイン状態を確認できませんでした。");
+      const res = await fetch("/api/history", {
+        method: "PATCH",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ id: item.id, favorite: next }),
+      });
+      const data = await parseJsonResponse(res);
+      if (!res.ok || data.error) throw new Error(data.error ?? "お気に入りを更新できませんでした");
+      apply(Boolean(data.is_favorite));
+    } catch (error) {
+      apply(!next);
+      setHistoryStatus(error instanceof Error ? error.message : "お気に入りを更新できませんでした");
+    } finally {
+      setHistoryFavoriteBusyId(null);
+    }
+  }, [getAuthToken, historyFavoriteBusyId]);
+
+  const favoritePickerItems = useMemo<FavoritePickerItem[]>(() => favoriteHistoryItems.map(item => ({
+    id: item.id,
+    url: item.generated_image_url,
+    mediaType: historyItemKind(item),
+    prompt: item.media_type === "analyze" ? (item.analyze_result?.prompt_ja || item.analyze_result?.prompt_en || item.prompt) : item.prompt,
+    createdAt: item.created_at,
+  })), [favoriteHistoryItems]);
+
   const toggleHistorySelection = useCallback((id: string) => {
     setSelectedHistoryIds(current =>
       current.includes(id) ? current.filter(selectedId => selectedId !== id) : [...current, id]
@@ -993,6 +1099,7 @@ export default function Home() {
 
       const deletedIds = new Set<string>(data.deletedIds ?? selectedHistoryIds);
       setHistoryItems(current => current.filter(item => !deletedIds.has(item.id)));
+      setFavoriteHistoryItems(current => current.filter(item => !deletedIds.has(item.id)));
       setSelectedHistoryIds([]);
       setHistoryStatus(`${deletedIds.size}件の履歴を削除しました。`);
     } catch (error) {
@@ -1532,11 +1639,20 @@ export default function Home() {
       target === "video-end" ? "video-end-file" :
       target === "faceswap-face" ? "faceswap-face-file" :
       target === "faceswap-body" ? "faceswap-body-file" :
+      target === "video-ref-video" ? "video-ref-video-file" :
+      target === "generate" ? "generate-source-file" :
+      target === "generate-bg" ? "generate-bg-file" :
+      target === "analyze" ? "analyze-source-file" :
+      target === "mosaic" ? "mosaic-source-file" :
+      target === "avatar" ? "avatar-source-file" :
+      target === "avatar-add" ? "avatar-add-file-" + (avatarAddTargetId ?? "") :
+      target === "step-source" ? "step-source-file" :
+      target === "step-bg" ? "step-bg-file" :
       "video-ref-image-file";
     const input = document.getElementById(id) as HTMLInputElement | null;
     setCastPicker(null);
     input?.click();
-  }, []);
+  }, [avatarAddTargetId]);
 
   // 選択シートで登録キャストの写真を選んだとき：File に変換して、端末から選んだときと同じ処理に渡す
   const applyCastPickerPhotos = useCallback(
@@ -1550,7 +1666,10 @@ export default function Home() {
         for (const item of items) {
           files.push(await imageUrlToFile(item.url, item.castName, token));
         }
-        const label = items.length === 1 ? items[0].castName + " の写真" : "登録キャストの写真" + items.length + "枚";
+        const fromFavorite = items.every(item => item.castName === "★ お気に入り");
+        const label = fromFavorite
+          ? (items.length === 1 ? "★ お気に入り" : "★ お気に入り" + items.length + "件")
+          : (items.length === 1 ? items[0].castName + " の写真" : "登録キャストの写真" + items.length + "枚");
         if (target === "edit") {
           handleEditUpload(files[0]);
           setEditStatus(label + "を元画像に設定しました。");
@@ -1577,6 +1696,39 @@ export default function Home() {
           setTargetSrc(URL.createObjectURL(files[0]));
           setFaceswapResult(null); setFaceswapResults([]); setFaceswapLightbox(null);
           setFaceswapStatus(label + "を体画像に設定しました。");
+        } else if (target === "generate") {
+          handleBgUpload(files[0]);
+          setBgStatus(label + "を元画像に設定しました。");
+        } else if (target === "generate-bg") {
+          handleBgBackgroundUpload(files[0]);
+        } else if (target === "analyze") {
+          setAnalyzeFile(files[0]);
+          setAnalyzeSrc(URL.createObjectURL(files[0]));
+          setAnalyzePrompt("");
+          setAnalyzePromptJa("");
+          setAnalyzeI2iPrompt("");
+          setAnalyzeI2iPromptJa("");
+          setAnalyzeDone(false);
+          setAnalyzeResult(null);
+          setAnalyzeStatus(label + "を解析する画像に設定しました。");
+        } else if (target === "mosaic") {
+          void handleMosaicUpload(files[0]);
+        } else if (target === "avatar") {
+          const dt = new DataTransfer();
+          files.forEach(f => dt.items.add(f));
+          handleAvatarFiles(dt.files);
+          setAvatarStatus(label + "を写真に設定しました。");
+        } else if (target === "avatar-add") {
+          const avatar = avatars.find(a => a.id === avatarAddTargetId);
+          if (avatar) {
+            const dt = new DataTransfer();
+            files.forEach(f => dt.items.add(f));
+            await addCastPhotos(avatar, dt.files);
+          }
+        } else if (target === "step-source" || target === "step-bg") {
+          setStepPicked({ slot: target === "step-bg" ? "background" : "source", file: files[0], nonce: Date.now() });
+        } else if (target === "video-ref-video") {
+          setVideoPickedRefVideos({ files, nonce: Date.now() });
         } else if (target === "video-ref") {
           const maxExtra = MAX_REF_IMAGES - 1;
           const errors: string[] = [];
@@ -1598,6 +1750,10 @@ export default function Home() {
         const message = error instanceof Error ? error.message : "キャスト画像を読み込めませんでした。";
         if (target === "edit") setEditStatus(message);
         else if (target === "edit-ref") setEditStatus(message);
+        else if (target === "generate" || target === "generate-bg") setBgStatus(message);
+        else if (target === "analyze") setAnalyzeStatus(message);
+        else if (target === "mosaic") setMosaicStage(message);
+        else if (target === "avatar" || target === "avatar-add") setAvatarStatus(message);
         else if (target === "faceswap-face" || target === "faceswap-body") setFaceswapStatus(message);
         else if (target === "video-end") setVideoFrameMessage(message);
         else if (target === "video-ref") setVideoRefMessage(message);
@@ -2949,6 +3105,7 @@ export default function Home() {
                 <label style={uploadButtonStyle}>
                   画像を選択する
                   <input
+                    id="generate-source-file"
                     type="file"
                     accept="image/*"
                     style={{ display: "none" }}
@@ -2960,6 +3117,9 @@ export default function Home() {
                     }}
                   />
                 </label>
+                <button type="button" style={{ ...smallButtonStyle, width: "100%", marginTop: 8, fontFamily: "inherit" }} onClick={() => setCastPicker({ target: "generate", castId: null })}>
+                  👤 登録キャスト / ★ お気に入りから選ぶ
+                </button>
 
                 {bgSrc ? (
                   <div style={{ marginTop: 14, borderRadius: 10, overflow: "hidden", background: "#000", border: "1px solid rgba(255,255,255,0.08)", position: "relative" }}>
@@ -3113,6 +3273,7 @@ export default function Home() {
                       <label style={uploadButtonStyle}>
                         背景にしたい写真を選択する
                         <input
+                          id="generate-bg-file"
                           type="file"
                           accept="image/*"
                           style={{ display: "none" }}
@@ -3122,6 +3283,9 @@ export default function Home() {
                           }}
                         />
                       </label>
+                        <button type="button" style={{ ...smallButtonStyle, width: "100%", marginTop: 8, fontFamily: "inherit" }} onClick={() => setCastPicker({ target: "generate-bg", castId: null })}>
+                          👤 登録キャスト / ★ お気に入りから選ぶ
+                        </button>
                       {bgBackgroundSrc ? (
                         <div style={{ marginTop: 12, borderRadius: 10, overflow: "hidden", background: "#000", border: "1px solid rgba(255,255,255,0.08)" }}>
                           <img src={bgBackgroundSrc} alt="背景" style={{ width: "100%", maxHeight: 200, objectFit: "contain", display: "block" }} />
@@ -3178,6 +3342,7 @@ export default function Home() {
                 <label style={uploadButtonStyle}>
                   画像を選択する
                   <input
+                    id="analyze-source-file"
                     type="file"
                     accept="image/*"
                     style={{ display: "none" }}
@@ -3196,6 +3361,9 @@ export default function Home() {
                     }}
                   />
                 </label>
+                <button type="button" style={{ ...smallButtonStyle, width: "100%", marginTop: 8, fontFamily: "inherit" }} onClick={() => setCastPicker({ target: "analyze", castId: null })}>
+                  👤 登録キャスト / ★ お気に入りから選ぶ
+                </button>
                 {analyzeSrc && (
                   <div style={{ marginTop: 12, borderRadius: 10, overflow: "hidden", background: "#000", border: "1px solid rgba(255,255,255,0.08)" }}>
                     <img src={analyzeSrc} alt="解析画像" style={{ width: "100%", maxHeight: 320, objectFit: "contain", display: "block" }} />
@@ -3299,6 +3467,9 @@ export default function Home() {
                       }}
                     />
                   </label>
+                  <button type="button" style={{ ...smallButtonStyle, fontSize: 11, fontFamily: "inherit" }} onClick={() => setCastPicker({ target: "analyze", castId: null })}>
+                    ★ お気に入り / キャスト
+                  </button>
                 </div>
                 <div style={{ fontSize: 11, color: "#8a7e6a", marginBottom: 4, marginTop: 8 }}>英語プロンプト</div>
                 <textarea
@@ -3589,7 +3760,10 @@ export default function Home() {
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                 {HISTORY_MEDIA_FILTERS.map(f => {
                   const active = historyMediaFilter === f.id;
-                  const count = f.id === "all" ? historyItems.length : historyItems.filter(item => historyItemKind(item) === f.id).length;
+                  const count =
+                    f.id === "all" ? historyItems.length :
+                    f.id === "favorite" ? favoriteHistoryItems.length :
+                    historyItems.filter(item => historyItemKind(item) === f.id).length;
                   return (
                     <button
                       key={f.id}
@@ -3617,15 +3791,24 @@ export default function Home() {
                     履歴を読み込み中...
                   </div>
                 </div>
-              ) : historyItems.length > 0 && historyMediaFilter !== "all" && !historyItems.some(item => historyItemKind(item) === historyMediaFilter) ? (
+              ) : historyMediaFilter === "favorite" && favoriteHistoryItems.length === 0 ? (
+                <div style={panelStyle}>
+                  <div style={{ minHeight: 160, display: "flex", alignItems: "center", justifyContent: "center", color: "#5f5648", fontSize: 13, textAlign: "center", padding: 20 }}>
+                    {favoriteHistoryLoading ? "★ お気に入りを読み込み中..." : "★ お気に入りの履歴はまだありません。各カードの「☆ お気に入り」を押すと、ここに集まり、各メニューの画像選択からも選べるようになります。"}
+                  </div>
+                </div>
+              ) : historyMediaFilter !== "favorite" && historyItems.length > 0 && historyMediaFilter !== "all" && !historyItems.some(item => historyItemKind(item) === historyMediaFilter) ? (
                 <div style={panelStyle}>
                   <div style={{ minHeight: 160, display: "flex", alignItems: "center", justifyContent: "center", color: "#5f5648", fontSize: 13, textAlign: "center", padding: 20 }}>
                     {historyMediaFilter === "analyze" ? "このページには AI解析 の履歴がありません。" : "このページには該当する履歴がありません。"}
                   </div>
                 </div>
-              ) : historyItems.length > 0 ? (
+              ) : historyMediaFilter === "favorite" || historyItems.length > 0 ? (
                 <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(190px, 1fr))", gap: 14 }}>
-                  {historyItems.filter(item => historyMediaFilter === "all" || historyItemKind(item) === historyMediaFilter).map(item => {
+                  {(historyMediaFilter === "favorite"
+                    ? favoriteHistoryItems
+                    : historyItems.filter(item => historyMediaFilter === "all" || historyItemKind(item) === historyMediaFilter)
+                  ).map(item => {
                     const hasMedia = Boolean(item.generated_image_url);
                     const isVideo = item.media_type === "video" || isVideoHistoryUrl(item.generated_image_url);
                     const selected = selectedHistoryIds.includes(item.id);
@@ -3662,6 +3845,24 @@ export default function Home() {
                             <input type="checkbox" checked={selected} onChange={() => toggleHistorySelection(item.id)} style={{ width: 13, height: 13, accentColor: "#b84242" }} />
                             選択
                           </label>
+                      <button
+                        type="button"
+                        aria-pressed={Boolean(item.is_favorite)}
+                        aria-label={item.is_favorite ? "この履歴のお気に入りを外す" : "この履歴をお気に入りにする"}
+                        disabled={historyFavoriteBusyId === item.id}
+                        onClick={() => void toggleHistoryFavorite(item)}
+                        style={{
+                          position: "absolute", top: 8, right: 8, zIndex: 2,
+                          display: "inline-flex", alignItems: "center", gap: 4,
+                          padding: "6px 9px", borderRadius: 999,
+                          background: item.is_favorite ? "rgba(201,168,76,0.95)" : "rgba(0,0,0,0.62)",
+                          color: item.is_favorite ? "#2a2110" : "#fff",
+                          border: item.is_favorite ? "1px solid #f0d27a" : "1px solid rgba(255,255,255,0.35)",
+                          fontSize: 11, fontWeight: 650, cursor: "pointer", fontFamily: "inherit",
+                        }}
+                      >
+                        {item.is_favorite ? "★ お気に入り済み" : "☆ お気に入り"}
+                      </button>
                           <div style={{ display: "block", aspectRatio: "3 / 4", background: "#111", overflow: "hidden" }}>
                             {hasMedia ? (
                               <a href={item.generated_image_url} target="_blank" rel="noreferrer" style={{ display: "block", width: "100%", height: "100%" }}>
@@ -3773,6 +3974,24 @@ export default function Home() {
                         />
                         選択
                       </label>
+                      <button
+                        type="button"
+                        aria-pressed={Boolean(item.is_favorite)}
+                        aria-label={item.is_favorite ? "この履歴のお気に入りを外す" : "この履歴をお気に入りにする"}
+                        disabled={historyFavoriteBusyId === item.id}
+                        onClick={() => void toggleHistoryFavorite(item)}
+                        style={{
+                          position: "absolute", top: 8, right: 8, zIndex: 2,
+                          display: "inline-flex", alignItems: "center", gap: 4,
+                          padding: "6px 9px", borderRadius: 999,
+                          background: item.is_favorite ? "rgba(201,168,76,0.95)" : "rgba(0,0,0,0.62)",
+                          color: item.is_favorite ? "#2a2110" : "#fff",
+                          border: item.is_favorite ? "1px solid #f0d27a" : "1px solid rgba(255,255,255,0.35)",
+                          fontSize: 11, fontWeight: 650, cursor: "pointer", fontFamily: "inherit",
+                        }}
+                      >
+                        {item.is_favorite ? "★ お気に入り済み" : "☆ お気に入り"}
+                      </button>
                       <div style={{ display: "block", aspectRatio: "3 / 4", background: "#111", overflow: "hidden" }}>
                         {!hasMedia ? (
                           <div style={{ width: "100%", height: "100%", display: "flex", alignItems: "center", justifyContent: "center", color: "#aaa", fontSize: 12, padding: 16, textAlign: "center" }}>
@@ -3813,12 +4032,29 @@ export default function Home() {
                               text={stripHistoryModeLabel(displayPrompt)}
                               style={{ ...smallButtonStyle, fontSize: 10, padding: "2px 8px" }}
                             />
-                            <button
-                              onClick={() => void addFavorite(stripHistoryModeLabel(displayPrompt), isVideo ? "video" : "image")}
-                              style={{ ...smallButtonStyle, fontSize: 10, padding: "2px 8px", background: "#9b8c5a", color: "#fff", border: "1px solid #9b8c5a" }}
-                            >
-                              ★ お気に入り
-                            </button>
+                            {(() => {
+                              const promptText = stripHistoryModeLabel(displayPrompt).trim();
+                              const saved = promptFavorites.some(f => f.kind === (isVideo ? "video" : "image") && f.prompt.trim() === promptText);
+                              return (
+                                <button
+                                  type="button"
+                                  disabled={saved}
+                                  onClick={() => void addFavorite(promptText, isVideo ? "video" : "image")}
+                                  title={saved ? "このプロンプトはお気に入りに保存済みです" : "このプロンプトをお気に入り一覧に保存します"}
+                                  style={{
+                                    ...smallButtonStyle,
+                                    fontSize: 10,
+                                    padding: "2px 8px",
+                                    background: saved ? "rgba(40,58,48,0.12)" : "#9b8c5a",
+                                    color: saved ? "#283a30" : "#fff",
+                                    border: saved ? "1px solid #283a30" : "1px solid #9b8c5a",
+                                    cursor: saved ? "default" : "pointer",
+                                  }}
+                                >
+                                  {saved ? "✓ プロンプト保存済み" : "☆ プロンプト保存"}
+                                </button>
+                              );
+                            })()}
                           </div>
                         )}
                         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, marginTop: 10 }}>
@@ -4256,6 +4492,7 @@ export default function Home() {
                     <label style={uploadButtonStyle}>
                       写真を選択する
                       <input
+                        id="avatar-source-file"
                         type="file"
                         accept="image/*"
                         multiple
@@ -4263,6 +4500,9 @@ export default function Home() {
                         onChange={event => handleAvatarFiles(event.target.files)}
                       />
                     </label>
+                    <button type="button" style={{ ...smallButtonStyle, width: "100%", marginTop: 8, fontFamily: "inherit" }} onClick={() => setCastPicker({ target: "avatar", castId: null })}>
+                      👤 登録キャスト / ★ お気に入りから選ぶ
+                    </button>
                     <div style={{ marginTop: 8, fontSize: 11, color: "#6a6258" }}>
                       正面が分かる写真を1枚以上（最大{MAX_CAST_PHOTOS}枚）アップロードしてください{avatarFiles.length > 0 ? "（" + avatarFiles.length + " / " + MAX_CAST_PHOTOS + "枚）" : ""}。登録には50クレジット使用します。登録後もキャスト一覧から写真を追加できます（追加は無料）。キャスト履歴は最大{MAX_AVATARS}人まで残せます。
                     </div>
@@ -4417,6 +4657,7 @@ export default function Home() {
                           >
                             {busy ? "処理中..." : photos.length >= MAX_CAST_PHOTOS ? "写真は上限の" + MAX_CAST_PHOTOS + "枚です" : "＋ 写真を追加（無料・あと" + (MAX_CAST_PHOTOS - photos.length) + "枚）"}
                             <input
+                              id={"avatar-add-file-" + avatar.id}
                               type="file"
                               accept="image/*"
                               multiple
@@ -4428,6 +4669,14 @@ export default function Home() {
                               }}
                             />
                           </label>
+                          <button
+                            type="button"
+                            disabled={busy || photos.length >= MAX_CAST_PHOTOS}
+                            onClick={() => { setAvatarAddTargetId(avatar.id); setCastPicker({ target: "avatar-add", castId: null }); }}
+                            style={{ ...smallButtonStyle, width: "100%", marginTop: 6, fontSize: 11, fontFamily: "inherit", opacity: busy || photos.length >= MAX_CAST_PHOTOS ? 0.5 : 1 }}
+                          >
+                            ★ お気に入り / キャストから追加
+                          </button>
                           {msg ? (
                             <div style={{ marginTop: 6, fontSize: 11, lineHeight: 1.5, color: msgError ? "#b84242" : "#4a7c50" }}>{msg}</div>
                           ) : null}
@@ -4467,6 +4716,7 @@ export default function Home() {
                 <label style={uploadButtonStyle}>
                   画像を選択する
                   <input
+                    id="mosaic-source-file"
                     type="file"
                     accept="image/*"
                     style={{ display: "none" }}
@@ -4478,6 +4728,9 @@ export default function Home() {
                     }}
                   />
                 </label>
+                <button type="button" style={{ ...smallButtonStyle, width: "100%", marginTop: 8, fontFamily: "inherit" }} onClick={() => setCastPicker({ target: "mosaic", castId: null })}>
+                  👤 登録キャスト / ★ お気に入りから選ぶ
+                </button>
 
                 {avatars.length > 0 ? (
                   <div style={{ marginTop: 14 }}>
@@ -4744,7 +4997,15 @@ export default function Home() {
           ) : null}
 
           {tab === "step" ? (
-            <StepGenerationFlow embedded initialFile={stepInitialFile} onInitialFileConsumed={() => setStepInitialFile(null)} />
+            <StepGenerationFlow
+              embedded
+              initialFile={stepInitialFile}
+              onInitialFileConsumed={() => setStepInitialFile(null)}
+              pickedFile={stepPicked}
+              onPickedFileConsumed={() => setStepPicked(null)}
+              onRequestPickSource={() => setCastPicker({ target: "step-source", castId: null })}
+              onRequestPickBackground={() => setCastPicker({ target: "step-bg", castId: null })}
+            />
           ) : null}
 
           {tab === "edit" ? (
@@ -4752,7 +5013,7 @@ export default function Home() {
               <DropZone onFile={file => handleEditUpload(file)} style={panelStyle}>
                 <div style={sectionLabelStyle}>元画像</div>
                 <button type="button" style={{ ...uploadButtonStyle, fontFamily: "inherit" }} onClick={() => setCastPicker({ target: "edit", castId: null })}>
-                  画像を選択する（端末 / 登録キャスト）
+                  画像を選択する（端末 / キャスト / ★お気に入り）
                 </button>
                 <input
                     id="edit-source-file"
@@ -4824,7 +5085,7 @@ export default function Home() {
                       style={{ ...uploadButtonStyle, fontFamily: "inherit", marginTop: 10 }}
                       onClick={() => setCastPicker({ target: "edit-ref", castId: null })}
                     >
-                      リファレンス写真を追加（端末 / 登録キャスト）
+                      リファレンス写真を追加（端末 / キャスト / ★お気に入り）
                     </button>
                   ) : null}
                   <input
@@ -5152,7 +5413,7 @@ export default function Home() {
                 <DropZone onFile={file => { setFaceFile(file); setFaceSrc(URL.createObjectURL(file)); setFaceswapResult(null); setFaceswapResults([]); setFaceswapLightbox(null); setFaceswapStatus(""); }} style={panelStyle}>
                   <div style={sectionLabelStyle}>顔画像（元の顔）</div>
                   <button type="button" disabled={faceswapLoading} style={{ ...uploadButtonStyle, fontFamily: "inherit" }} onClick={() => setCastPicker({ target: "faceswap-face", castId: null })}>
-                    顔画像を選択する（端末 / 登録キャスト）
+                    顔画像を選択する（端末 / キャスト / ★お気に入り）
                   </button>
                   <input
                     id="faceswap-face-file"
@@ -5180,7 +5441,7 @@ export default function Home() {
                 <DropZone onFile={file => { setTargetFile(file); setTargetSrc(URL.createObjectURL(file)); setFaceswapResult(null); setFaceswapResults([]); setFaceswapLightbox(null); setFaceswapStatus(""); }} style={panelStyle}>
                   <div style={sectionLabelStyle}>体画像（合成先）</div>
                   <button type="button" disabled={faceswapLoading} style={{ ...uploadButtonStyle, fontFamily: "inherit" }} onClick={() => setCastPicker({ target: "faceswap-body", castId: null })}>
-                    体画像を選択する（端末 / 登録キャスト）
+                    体画像を選択する（端末 / キャスト / ★お気に入り）
                   </button>
                   <input
                     id="faceswap-body-file"
@@ -5485,7 +5746,7 @@ export default function Home() {
               <DropZone onFile={file => handleVideoUpload(file)} style={panelStyle}>
                 <div style={sectionLabelStyle}>元画像</div>
                 <button type="button" style={{ ...uploadButtonStyle, fontFamily: "inherit" }} onClick={() => setCastPicker({ target: "video", castId: null })}>
-                  画像を選択する（端末 / 登録キャスト）
+                  画像を選択する（端末 / キャスト / ★お気に入り）
                 </button>
                 <input
                   id="video-source-file"
@@ -5573,6 +5834,9 @@ export default function Home() {
                     onRefAudiosChange={setVideoRefAudios}
                     onPromoteImage={promoteVideoExtraImage}
                     onRequestAddImages={() => setCastPicker({ target: "video-ref", castId: null })}
+                    onRequestAddVideos={() => setCastPicker({ target: "video-ref-video", castId: null })}
+                    incomingVideos={videoPickedRefVideos}
+                    onIncomingVideosConsumed={() => setVideoPickedRefVideos(null)}
                   />
                 )}
 
@@ -6139,16 +6403,36 @@ export default function Home() {
           castPicker?.target === "video-ref" ? "参照画像を追加" :
           castPicker?.target === "faceswap-face" ? "顔画像を選ぶ（顔ハメ）" :
           castPicker?.target === "faceswap-body" ? "体画像を選ぶ（顔ハメ）" :
+          castPicker?.target === "video-ref-video" ? "参照動画を選ぶ（★ お気に入り動画）" :
+          castPicker?.target === "generate" ? "元画像を選ぶ（背景生成）" :
+          castPicker?.target === "generate-bg" ? "背景にしたい写真を選ぶ" :
+          castPicker?.target === "analyze" ? "解析する画像を選ぶ" :
+          castPicker?.target === "mosaic" ? "モザイクする画像を選ぶ" :
+          castPicker?.target === "avatar" ? "キャスト登録の写真を選ぶ" :
+          castPicker?.target === "avatar-add" ? "キャストに追加する写真を選ぶ" :
+          castPicker?.target === "step-source" ? "写真を選ぶ（ステップ生成）" :
+          castPicker?.target === "step-bg" ? "背景写真を選ぶ（ステップ生成）" :
           "元画像を選ぶ（動画生成）"
         }
         casts={avatars.map(a => ({ id: a.id, name: a.name, photos: castPhotosOf(a) }))}
-        multiple={castPicker?.target === "video-ref" || castPicker?.target === "edit-ref"}
-        maxPick={castPicker?.target === "video-ref" ? Math.max(1, MAX_REF_IMAGES - 1 - videoExtraImages.length) : castPicker?.target === "edit-ref" ? Math.max(1, MAX_EDIT_REF_PHOTOS - editRefFiles.length) : 1}
+        multiple={castPicker?.target === "video-ref" || castPicker?.target === "edit-ref" || castPicker?.target === "video-ref-video" || castPicker?.target === "avatar" || castPicker?.target === "avatar-add"}
+        maxPick={
+          castPicker?.target === "video-ref" ? Math.max(1, MAX_REF_IMAGES - 1 - videoExtraImages.length) :
+          castPicker?.target === "edit-ref" ? Math.max(1, MAX_EDIT_REF_PHOTOS - editRefFiles.length) :
+          castPicker?.target === "video-ref-video" ? Math.max(1, MAX_REF_VIDEOS - videoRefVideos.length) :
+          castPicker?.target === "avatar" ? MAX_CAST_PHOTOS :
+          castPicker?.target === "avatar-add" ? Math.max(1, MAX_CAST_PHOTOS - (avatars.find(a => a.id === avatarAddTargetId) ? castPhotosOf(avatars.find(a => a.id === avatarAddTargetId)!).length : 0)) :
+          1
+        }
         initialCastId={castPicker?.castId ?? null}
         busy={castPickerBusy}
         onPickDevice={() => castPicker && openDevicePickerFor(castPicker.target)}
         onPickCastPhotos={items => void applyCastPickerPhotos(items)}
         onClose={() => { if (!castPickerBusy) setCastPicker(null); }}
+        favorites={favoritePickerItems}
+        favoritesLoading={favoriteHistoryLoading}
+        favoriteMedia={castPicker?.target === "video-ref-video" ? "video" : "image"}
+        onOpen={() => { void loadFavoriteHistory(); }}
       />
 
       {castPhotoViewer && (

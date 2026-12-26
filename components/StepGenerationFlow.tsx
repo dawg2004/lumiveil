@@ -271,10 +271,20 @@ export default function StepGenerationFlow({
   embedded = false,
   initialFile = null,
   onInitialFileConsumed,
+  pickedFile = null,
+  onPickedFileConsumed,
+  onRequestPickSource,
+  onRequestPickBackground,
 }: {
   embedded?: boolean;
   initialFile?: File | null;
   onInitialFileConsumed?: () => void;
+  /** 選択シート（登録キャスト / ★ お気に入り）から渡された画像 */
+  pickedFile?: { slot: "source" | "background"; file: File; nonce: number } | null;
+  onPickedFileConsumed?: () => void;
+  /** 「登録キャスト / ★ お気に入りから選ぶ」を押したとき */
+  onRequestPickSource?: () => void;
+  onRequestPickBackground?: () => void;
 } = {}) {
   const [chat, setChat] = useState<ChatResponse>({
     state: "waiting_user_photo",
@@ -438,6 +448,23 @@ export default function StepGenerationFlow({
     onInitialFileConsumed?.();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialFile]);
+
+  useEffect(() => {
+    if (!pickedFile) return;
+    const file = pickedFile.file;
+    if (pickedFile.slot === "background") {
+      setBackgroundFile(file);
+      const backgroundImageUrl = URL.createObjectURL(file);
+      pushTurn("背景写真をアップロードしました", { userImage: backgroundImageUrl });
+      void postChat({ event: "background_photo_uploaded", backgroundImageUrl }).catch(error => {
+        window.alert(error instanceof Error ? error.message : TEXT.chatError);
+      });
+    } else {
+      void loadSourceFile(file, "★ お気に入り / 登録キャストから写真を読み込みました");
+    }
+    onPickedFileConsumed?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pickedFile?.nonce]);
 
   async function handleSourceImageChange(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
@@ -1136,7 +1163,7 @@ export default function StepGenerationFlow({
 
       {/* 写真エリア */}
       {chat.state === "waiting_user_photo" ? (
-        <UploadCard label={TEXT.userPhoto} accept="image/*" onChange={handleSourceImageChange} />
+        <UploadCard label={TEXT.userPhoto} accept="image/*" onChange={handleSourceImageChange} inputId="step-source-file" onRequestPick={onRequestPickSource} />
       ) : (
         <div className="relative overflow-hidden rounded-2xl border border-stone-700/70 bg-stone-950">
           {isCompleted && chat.session.resultImageUrl ? (
@@ -1292,7 +1319,7 @@ export default function StepGenerationFlow({
       {chat.state === "waiting_background_photo" ? (
         <div className="grid gap-3 ss-card rounded-2xl border border-stone-700/70 bg-stone-900/90">
           <Flux2QualityToggle selected={flux2Quality} onSelect={selectFlux2Quality} />
-          <UploadCard label={TEXT.backgroundPhoto} accept="image/*" onChange={handleBackgroundImageChange} />
+          <UploadCard label={TEXT.backgroundPhoto} accept="image/*" onChange={handleBackgroundImageChange} inputId="step-bg-file" onRequestPick={onRequestPickBackground} />
         </div>
       ) : null}
 
@@ -1484,7 +1511,7 @@ export default function StepGenerationFlow({
           {!(chat.state === "processing" && busyLabel) ? (
             <BotMessage text={chat.message ?? STATE_PROMPTS[chat.state] ?? ""}>
               {chat.state === "waiting_user_photo" ? (
-                <UploadCard label={TEXT.userPhoto} accept="image/*" onChange={handleSourceImageChange} />
+                <UploadCard label={TEXT.userPhoto} accept="image/*" onChange={handleSourceImageChange} inputId="step-source-file" onRequestPick={onRequestPickSource} />
               ) : null}
 
               {chat.state === "photo_uploaded_menu" ? (
@@ -1575,7 +1602,7 @@ export default function StepGenerationFlow({
               {chat.state === "waiting_background_photo" ? (
                 <div className="grid gap-3">
                   <Flux2QualityToggle selected={flux2Quality} onSelect={selectFlux2Quality} />
-                  <UploadCard label={TEXT.backgroundPhoto} accept="image/*" onChange={handleBackgroundImageChange} />
+                  <UploadCard label={TEXT.backgroundPhoto} accept="image/*" onChange={handleBackgroundImageChange} inputId="step-bg-file" onRequestPick={onRequestPickBackground} />
                 </div>
               ) : null}
 
@@ -1903,18 +1930,34 @@ function UploadCard({
   accept,
   onChange,
   disabled,
+  inputId,
+  onRequestPick,
 }: {
   label: string;
   accept: string;
   onChange: (event: ChangeEvent<HTMLInputElement>) => void;
   disabled?: boolean;
+  inputId?: string;
+  onRequestPick?: () => void;
 }) {
   return (
-    <label className="flex cursor-pointer flex-col items-center justify-center rounded-lg border border-dashed border-stone-700 bg-stone-950 px-4 py-8 text-center transition hover:border-[#c9a84c]/60 hover:bg-stone-900">
-      <span className="text-sm font-medium text-stone-100">{label}</span>
-      <span className="mt-2 text-xs text-stone-400">{disabled ? TEXT.backgroundUploadHint : TEXT.imageSelectHint}</span>
-      <input accept={accept} className="hidden" disabled={disabled} onChange={onChange} type="file" />
-    </label>
+    <div className="flex flex-col gap-2">
+      <label className="flex cursor-pointer flex-col items-center justify-center rounded-lg border border-dashed border-stone-700 bg-stone-950 px-4 py-8 text-center transition hover:border-[#c9a84c]/60 hover:bg-stone-900">
+        <span className="text-sm font-medium text-stone-100">{label}</span>
+        <span className="mt-2 text-xs text-stone-400">{disabled ? TEXT.backgroundUploadHint : TEXT.imageSelectHint}</span>
+        <input id={inputId} accept={accept} className="hidden" disabled={disabled} onChange={onChange} type="file" />
+      </label>
+      {onRequestPick && (
+        <button
+          type="button"
+          disabled={disabled}
+          onClick={onRequestPick}
+          className="min-h-[40px] rounded-lg border border-stone-600 px-3 py-2 text-xs text-stone-200 transition hover:border-[#c9a84c]/60 hover:bg-stone-800"
+        >
+          👤 登録キャスト / ★ お気に入りから選ぶ
+        </button>
+      )}
+    </div>
   );
 }
 

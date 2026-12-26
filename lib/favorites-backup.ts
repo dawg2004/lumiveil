@@ -167,7 +167,7 @@ export function parseFavoritesBackup(input: unknown): ParsedBackup {
       continue;
     }
     const prompt = typeof o.prompt === "string" ? o.prompt.trim() : "";
-    if (!prompt || prompt.length > MAX_BACKUP_PROMPT_CHARS) { invalid++; continue; }
+    if (!prompt || prompt.length > MAX_BACKUP_PROMPT_CHARS || prompt.startsWith("__history_fav__:")) { invalid++; continue; }
     items.push({ category, prompt });
   }
   return { ok: true, items, invalid };
