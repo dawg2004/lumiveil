@@ -64,6 +64,8 @@ function isSiraySeedreamChoice(value: string): value is SiraySeedreamChoice {
 const SIRAY_POLL_TIMEOUT_MS = 180_000;
 // 画像編集タブで 1 回の実行で出せる最大枚数
 const MAX_OUTPUT_COUNT = 4;
+// 画像編集タブで元画像に追加できるリファレンス写真の最大枚数（入力画像は元画像を含めて最大 4 枚）
+const MAX_REFERENCE_IMAGES = 3;
 // Siray の Seedream は size が固定リスト（aspect_ratio: auto が無い）なので、入力画像の縦横比に一番近いサイズを選ぶ。
 // 1k 階層は $0.045、2k 階層は $0.09（公式料金表より）。
 const SIRAY_SEEDREAM_SIZES: Record<"1k" | "2k", Array<{ size: string; width: number; height: number }>> = {
@@ -474,6 +476,8 @@ export async function POST(req: NextRequest) {
     const formData = await req.formData();
     const file = formData.get("file");
     const file2 = formData.get("file2");
+    // 画像編集タブの追加リファレンス写真（任意・最大 3 枚）。同じ名前 "ref_files" で複数送られる。
+    const refFilesRaw = formData.getAll("ref_files");
     const prompt = String(formData.get("prompt") ?? "").trim();
     const resolution = String(formData.get("resolution") ?? "1k");
     const providerRaw = String(formData.get("provider") ?? "grok");
@@ -531,6 +535,19 @@ export async function POST(req: NextRequest) {
 
     const fullPrompt = `${FACE_PRESERVATION_PROMPT}\n${WATERMARK_REMOVAL_PROMPT}\n\n${prompt}`;
 
+    // 追加の入力画像: ref_files があればそれを使い、無ければ従来の file2（ステップ生成・顔ハメ）を使う。
+    // 空のファイル（未選択の input が送る size 0 の File）は無視する。
+    const refFiles = refFilesRaw.filter((entry): entry is File => entry instanceof File && entry.size > 0);
+    if (refFilesRaw.some((entry) => !(entry instanceof File))) {
+      return NextResponse.json({ error: "invalid ref_files" }, { status: 400 });
+    }
+    if (refFiles.length > MAX_REFERENCE_IMAGES) {
+      return NextResponse.json({ error: "リファレンス写真は最大" + MAX_REFERENCE_IMAGES + "枚までです。" }, { status: 400 });
+    }
+    const extraFiles: File[] = refFiles.length > 0 ? refFiles : file2 instanceof File ? [file2] : [];
+    // 元画像 + 追加画像（最大 4 枚）。各プロバイダーへこの順番で渡す。
+    const inputFiles: File[] = [file, ...extraFiles];
+
     if (provider === "siray-seedream") {
       // API キーは環境変数から取得する（コードに直書きしない）
       const SIRAY_KEY = process.env.SIRAY_API_KEY;
@@ -548,7 +565,7 @@ export async function POST(req: NextRequest) {
       }
       const seedreamModel = SIRAY_SEEDREAM_MODELS[seedreamChoice];
 
-      const files = [file, ...(file2 instanceof File ? [file2] : [])];
+      const files = inputFiles;
       costInfo = {
         model_id: seedreamModel,
         resolution: resolution === "2k" ? "2k" : "1k",
@@ -570,7 +587,7 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: "SIRAY_API_KEY is not configured" }, { status: 500 });
       }
 
-      const files = [file, ...(file2 instanceof File ? [file2] : [])];
+      const files = inputFiles;
       const grokSize = toSirayGrokSize(resolution);
       costInfo = {
         model_id: SIRAY_GROK_EDIT_MODEL,
@@ -601,7 +618,7 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: "FAL_API_KEY is not configured" }, { status: 500 });
       }
 
-      const inputCount = file2 instanceof File ? 2 : 1;
+      const inputCount = inputFiles.length;
       const flux2ImageSize = isFlux2Provider(provider) ? await getPersonImageSize(file) : null;
 
       // 実費を先に見積もって残高を確認する（アップロード・生成の前）
@@ -636,10 +653,9 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: insufficientCreditsMessage(creditsPerImage * outputCount, currentCredits) }, { status: 402 });
       }
 
-      const imageUrl = await uploadToFal(file);
-      const imageUrls = [imageUrl];
-      if (file2 instanceof File) {
-        imageUrls.push(await uploadToFal(file2));
+      const imageUrls: string[] = [];
+      for (const inputFile of inputFiles) {
+        imageUrls.push(await uploadToFal(inputFile));
       }
 
       const fluxPrompt = `Change the clothing according to this instruction: ${prompt}. Keep the person's face, identity, pose, and background as close as possible. Remove any watermarks.`;

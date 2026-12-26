@@ -94,7 +94,9 @@ function castPhotosOf(avatar: RegisteredAvatar): string[] {
   return avatar.face_image_url ? [avatar.face_image_url] : [];
 }
 
-type CastPickerTarget = "edit" | "video" | "video-end" | "video-ref";
+type CastPickerTarget = "edit" | "edit-ref" | "video" | "video-end" | "video-ref";
+// 画像編集タブで元画像に追加できるリファレンス写真の最大枚数
+const MAX_EDIT_REF_PHOTOS = 3;
 type GenerationHistoryItem = {
   id: string;
   avatar_id: string | null;
@@ -324,6 +326,9 @@ export default function Home() {
 
   const [editFile, setEditFile] = useState<File | null>(null);
   const [editSrc, setEditSrc] = useState<string | null>(null);
+  // 画像編集タブの追加リファレンス写真（任意・最大 3 枚）。プレビューは object URL で、削除・リセット時に解放する。
+  const [editRefFiles, setEditRefFiles] = useState<File[]>([]);
+  const [editRefPreviews, setEditRefPreviews] = useState<string[]>([]);
   const [editPrompt, setEditPrompt] = useState("");
   const [editResolution, setEditResolution] = useState<EditResolution>("1k");
   // 画像編集タブの「サイズ（縦横比）」。auto = 元画像に合わせる（従来の挙動）
@@ -1426,10 +1431,45 @@ export default function Home() {
     setEditStatus("");
   }, []);
 
+  const addEditRefFiles = useCallback((incoming: File[]) => {
+    const images = incoming.filter(file => !file.type || file.type.startsWith("image/"));
+    if (images.length === 0) return;
+    const room = MAX_EDIT_REF_PHOTOS - editRefFiles.length;
+    if (room <= 0) {
+      setEditStatus("リファレンス写真は最大" + MAX_EDIT_REF_PHOTOS + "枚までです。");
+      return;
+    }
+    const accepted = images.slice(0, room);
+    const previews = accepted.map(file => URL.createObjectURL(file));
+    setEditRefFiles(prev => [...prev, ...accepted].slice(0, MAX_EDIT_REF_PHOTOS));
+    setEditRefPreviews(prev => [...prev, ...previews].slice(0, MAX_EDIT_REF_PHOTOS));
+    if (images.length > room) {
+      setEditStatus("リファレンス写真は最大" + MAX_EDIT_REF_PHOTOS + "枚までです。" + room + "枚だけ追加しました。");
+    }
+  }, [editRefFiles.length]);
+
+  const removeEditRefFile = useCallback((index: number) => {
+    setEditRefPreviews(prev => {
+      const url = prev[index];
+      if (url) URL.revokeObjectURL(url);
+      return prev.filter((_, i) => i !== index);
+    });
+    setEditRefFiles(prev => prev.filter((_, i) => i !== index));
+  }, []);
+
+  const clearEditRefFiles = useCallback(() => {
+    setEditRefPreviews(prev => {
+      prev.forEach(url => URL.revokeObjectURL(url));
+      return [];
+    });
+    setEditRefFiles([]);
+  }, []);
+
   // 選択シートの「端末から選択」：対象の hidden input を同じタップ操作の中で開く
   const openDevicePickerFor = useCallback((target: CastPickerTarget) => {
     const id =
       target === "edit" ? "edit-source-file" :
+      target === "edit-ref" ? "edit-ref-file" :
       target === "video" ? "video-source-file" :
       target === "video-end" ? "video-end-file" :
       "video-ref-image-file";
@@ -1454,6 +1494,8 @@ export default function Home() {
         if (target === "edit") {
           handleEditUpload(files[0]);
           setEditStatus(label + "を元画像に設定しました。");
+        } else if (target === "edit-ref") {
+          addEditRefFiles(files);
         } else if (target === "video") {
           handleVideoUpload(files[0]);
           setVideoStatus(label + "を元画像に設定しました。");
@@ -1485,6 +1527,7 @@ export default function Home() {
       } catch (error) {
         const message = error instanceof Error ? error.message : "キャスト画像を読み込めませんでした。";
         if (target === "edit") setEditStatus(message);
+        else if (target === "edit-ref") setEditStatus(message);
         else if (target === "video-end") setVideoFrameMessage(message);
         else if (target === "video-ref") setVideoRefMessage(message);
         else setVideoStatus(message);
@@ -1493,7 +1536,7 @@ export default function Home() {
         setCastPickerBusy(false);
       }
     },
-    [castPicker, getAuthToken, handleEditUpload, handleVideoUpload, videoExtraImages]
+    [addEditRefFiles, castPicker, getAuthToken, handleEditUpload, handleVideoUpload, videoExtraImages]
   );
 
   const submitEdit = useCallback(async () => {
@@ -1506,6 +1549,8 @@ export default function Home() {
       const formData = new FormData();
       formData.append("file", editFile);
       formData.append("prompt", editPrompt);
+      // 追加リファレンス写真（任意・最大 3 枚）。サーバー側は同じ名前 ref_files で受け取る。
+      for (const refFile of editRefFiles.slice(0, MAX_EDIT_REF_PHOTOS)) formData.append("ref_files", refFile);
 
       setEditStatus(
         editModel === "qwen" ? "Qwen Image Edit 2.0 で編集中..." :
@@ -1584,16 +1629,17 @@ export default function Home() {
     } finally {
       setEditLoading(false);
     }
-  }, [beginHistoryWatch, editAspectRatio, editFile, editModel, editOutputCount, editPrompt, editResolution, getAuthToken, loadCredits, loadHistory]);
+  }, [beginHistoryWatch, editAspectRatio, editFile, editModel, editOutputCount, editPrompt, editRefFiles, editResolution, getAuthToken, loadCredits, loadHistory]);
 
   const resetEdit = useCallback(() => {
     setEditFile(null);
     setEditSrc(null);
+    clearEditRefFiles();
     setEditResult(null);
     setEditResults([]);
     setEditLightbox(null);
     setEditStatus("");
-  }, []);
+  }, [clearEditRefFiles]);
 
   const recoverFaceswap = useCallback(async (
     error: unknown,
@@ -2403,7 +2449,7 @@ export default function Home() {
       case "edit":
         return {
           label: editLoading ? "編集中..." : editOutputCount > 1 ? "画像編集する（" + editOutputCount + "枚）" : "画像編集する",
-          credits: editTabCredits(editModel, editModel === "grok" || editModel === "seedream55" ? editResolution : "2k") * editOutputCount,
+          credits: editTabCredits(editModel, editModel === "grok" || editModel === "seedream55" ? editResolution : "2k", 1 + editRefFiles.length) * editOutputCount,
           disabled: !editFile || !editPrompt.trim() || editLoading,
           onClick: () => void submitEdit(),
         };
@@ -4459,6 +4505,54 @@ export default function Home() {
                   </div>
                 )}
 
+                <div style={{ marginTop: 16, paddingTop: 14, borderTop: "1px solid rgba(0,0,0,0.08)" }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                    <div style={{ ...sectionLabelStyle, marginBottom: 0 }}>リファレンス写真（任意・最大3枚）</div>
+                    <span style={{ fontSize: 11, color: "#6a6258", whiteSpace: "nowrap" }}>{editRefFiles.length} / {MAX_EDIT_REF_PHOTOS} 枚</span>
+                  </div>
+                  <div style={{ marginTop: 6, fontSize: 11, color: "#6a6258" }}>
+                    服装・背景・ポーズなどの参考画像を最大3枚まで追加できます。
+                  </div>
+                  {editRefPreviews.length > 0 ? (
+                    <div style={{ display: "flex", gap: 8, marginTop: 10, flexWrap: "wrap" }}>
+                      {editRefPreviews.map((src, index) => (
+                        <div key={src} style={{ position: "relative", width: 72, height: 72, borderRadius: 8, overflow: "hidden", border: "1px solid rgba(0,0,0,0.12)", background: "#000" }}>
+                          <img src={src} alt={"リファレンス写真 " + (index + 1)} style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }} />
+                          <button
+                            type="button"
+                            aria-label={"リファレンス写真" + (index + 1) + "を削除"}
+                            onClick={() => removeEditRefFile(index)}
+                            style={{ position: "absolute", top: 3, right: 3, width: 22, height: 22, borderRadius: 11, border: "none", background: "rgba(0,0,0,0.72)", color: "#fff", cursor: "pointer", fontSize: 14, lineHeight: "22px", padding: 0 }}
+                          >
+                            ×
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  ) : null}
+                  {editRefFiles.length < MAX_EDIT_REF_PHOTOS ? (
+                    <button
+                      type="button"
+                      style={{ ...uploadButtonStyle, fontFamily: "inherit", marginTop: 10 }}
+                      onClick={() => setCastPicker({ target: "edit-ref", castId: null })}
+                    >
+                      リファレンス写真を追加（端末 / 登録キャスト）
+                    </button>
+                  ) : null}
+                  <input
+                    id="edit-ref-file"
+                    type="file"
+                    accept="image/*"
+                    multiple
+                    style={{ display: "none" }}
+                    onChange={event => {
+                      const files = Array.from(event.target.files ?? []);
+                      if (files.length > 0) addEditRefFiles(files);
+                      event.target.value = "";
+                    }}
+                  />
+                </div>
+
                 {editResult ? (
                   <div id="edit-result-anchor" style={{ marginTop: 20, scrollMarginTop: 64 }}>
                     <div style={{ ...sectionLabelStyle, marginBottom: 10 }}>編集後</div>
@@ -4625,7 +4719,7 @@ export default function Home() {
                           : editModel === "flux"
                             ? "接続先: fal.ai / fal-ai/flux-pro/kontext/multi"
                             : "接続先: Siray / x-ai/grok-imagine-image-2-i2i"}
-                    ・料金目安: {editTabCredits(editModel, editModel === "grok" || editModel === "seedream55" ? editResolution : "2k")}クレジット{editOutputCount > 1 ? "/枚" : ""}
+                    ・料金目安: {editTabCredits(editModel, editModel === "grok" || editModel === "seedream55" ? editResolution : "2k", 1 + editRefFiles.length)}クレジット{editOutputCount > 1 ? "/枚" : ""}
                   </div>
                 </div>
 
@@ -4692,8 +4786,8 @@ export default function Home() {
                   </div>
                   <div style={{ marginTop: 8, fontSize: 11, color: "#6a6258" }}>
                     料金目安: {editOutputCount > 1
-                      ? "1枚" + editTabCredits(editModel, editModel === "grok" || editModel === "seedream55" ? editResolution : "2k") + "クレジット × " + editOutputCount + "枚 = " + editTabCredits(editModel, editModel === "grok" || editModel === "seedream55" ? editResolution : "2k") * editOutputCount + "クレジット"
-                      : editTabCredits(editModel, editModel === "grok" || editModel === "seedream55" ? editResolution : "2k") + "クレジット"}。{editModel === "seedream55" || editModel === "seedream" || editModel === "qwen"
+                      ? "1枚" + editTabCredits(editModel, editModel === "grok" || editModel === "seedream55" ? editResolution : "2k", 1 + editRefFiles.length) + "クレジット × " + editOutputCount + "枚 = " + editTabCredits(editModel, editModel === "grok" || editModel === "seedream55" ? editResolution : "2k", 1 + editRefFiles.length) * editOutputCount + "クレジット"
+                      : editTabCredits(editModel, editModel === "grok" || editModel === "seedream55" ? editResolution : "2k", 1 + editRefFiles.length) + "クレジット"}。{editModel === "seedream55" || editModel === "seedream" || editModel === "qwen"
                       ? "顔を保ったまま編集するのが得意です（まれに顔が変わることがあります）。"
                       : "顔をできるだけ保つ指定を入れています（まれに顔が変わることがあります）。"}
                     {/* fal.ai 経由のモデルのときだけ表示（Seedream 5.5 Spicy と Grok Imagine 2.0 は Siray 経由） */}
@@ -4751,7 +4845,7 @@ export default function Home() {
                     }}
                   >
                     {editLoading ? "編集中..." : editOutputCount > 1
-                      ? "画像編集する（" + editOutputCount + "枚・" + editTabCredits(editModel, editModel === "grok" || editModel === "seedream55" ? editResolution : "2k") * editOutputCount + "クレジット）"
+                      ? "画像編集する（" + editOutputCount + "枚・" + editTabCredits(editModel, editModel === "grok" || editModel === "seedream55" ? editResolution : "2k", 1 + editRefFiles.length) * editOutputCount + "クレジット）"
                       : "画像編集する"}
                   </button>
                   <button onClick={resetEdit} style={{ ...smallButtonStyle, width: "100%", marginTop: 10 }}>
@@ -5655,13 +5749,14 @@ export default function Home() {
         open={castPicker !== null}
         title={
           castPicker?.target === "edit" ? "元画像を選ぶ（画像編集）" :
+          castPicker?.target === "edit-ref" ? "リファレンス写真を追加（画像編集）" :
           castPicker?.target === "video-end" ? "エンド画像を選ぶ" :
           castPicker?.target === "video-ref" ? "参照画像を追加" :
           "元画像を選ぶ（動画生成）"
         }
         casts={avatars.map(a => ({ id: a.id, name: a.name, photos: castPhotosOf(a) }))}
-        multiple={castPicker?.target === "video-ref"}
-        maxPick={castPicker?.target === "video-ref" ? Math.max(1, MAX_REF_IMAGES - 1 - videoExtraImages.length) : 1}
+        multiple={castPicker?.target === "video-ref" || castPicker?.target === "edit-ref"}
+        maxPick={castPicker?.target === "video-ref" ? Math.max(1, MAX_REF_IMAGES - 1 - videoExtraImages.length) : castPicker?.target === "edit-ref" ? Math.max(1, MAX_EDIT_REF_PHOTOS - editRefFiles.length) : 1}
         initialCastId={castPicker?.castId ?? null}
         busy={castPickerBusy}
         onPickDevice={() => castPicker && openDevicePickerFor(castPicker.target)}
