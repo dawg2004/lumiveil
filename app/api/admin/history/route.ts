@@ -43,7 +43,7 @@ export async function GET(req: NextRequest) {
     }
 
     const admin = getAdminClient();
-    const baseColumns = "id, shop_id, avatar_id, prompt, credits_used, created_at, settings";
+    const baseColumns = "id, shop_id, avatar_id, prompt, image_urls, credits_used, created_at, settings";
     let result: { data: unknown; error: { message: string } | null } = await admin
       .from("generation_history")
       .select(`${baseColumns}, cost_usd, model_id`)
@@ -66,6 +66,10 @@ export async function GET(req: NextRequest) {
 
     const history = ((result.data ?? []) as Array<Record<string, any>>).map(item => {
       const parsed = parseHistoryPrompt(item.prompt);
+      const isAnalyze = item?.settings?.media_type === "analyze";
+      const imageUrls = Array.isArray(item.image_urls) ? item.image_urls : [];
+      const analyzeSettings = isAnalyze ? (item.settings as Record<string, unknown>) : null;
+      const str = (value: unknown) => (typeof value === "string" ? value : "");
       const cost = resolveHistoryCost({
         prompt: parsed.prompt,
         settings: item.settings,
@@ -79,12 +83,19 @@ export async function GET(req: NextRequest) {
         credits_used: item.credits_used,
         created_at: item.created_at,
         prompt: parsed.prompt,
-        generated_image_url: parsed.url,
-        media_type: parsed.kind,
+        generated_image_url: parsed.url || (typeof imageUrls[0] === "string" ? imageUrls[0] : ""),
+        media_type: isAnalyze ? "analyze" : parsed.kind,
         cost_usd: cost.usd,
         cost_estimated: cost.estimated,
         model_id: cost.model_id,
-        model_label: cost.model_label,
+        // AI解析のモデルは生成モデルの料金表に無いので、解析時に保存した表示名を使う
+        model_label: analyzeSettings
+          ? str(analyzeSettings.model_label) || str(analyzeSettings.model_id) || cost.model_label
+          : cost.model_label,
+        analyze_mode: analyzeSettings ? (analyzeSettings.analyze_mode === "spicy" ? "spicy" : "normal") : null,
+        analyze_i2i_prompt: analyzeSettings
+          ? str(analyzeSettings.i2i_prompt_ja) || str(analyzeSettings.i2i_prompt_en)
+          : "",
       };
     });
 

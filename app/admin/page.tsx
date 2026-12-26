@@ -10,13 +10,17 @@ type AdminHistoryItem = {
   avatar_id: string | null;
   prompt: string | null;
   generated_image_url: string;
-  media_type?: "image" | "video";
+  media_type?: "image" | "video" | "analyze";
   credits_used: number | null;
   created_at: string;
   cost_usd?: number | null;
   cost_estimated?: boolean;
   model_id?: string | null;
   model_label?: string | null;
+  /** AI解析の履歴のとき: 通常 / Spicy */
+  analyze_mode?: "normal" | "spicy" | null;
+  /** AI解析の履歴のとき: i2i 向けプロンプト（日本語優先） */
+  analyze_i2i_prompt?: string;
 };
 
 type AdminAccount = {
@@ -185,14 +189,15 @@ export default function AdminPage() {
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(210px, 1fr))", gap: 14 }}>
             {filteredItems.map(item => {
               const hasMedia = Boolean(item.generated_image_url);
-              const isVideo = item.media_type === "video" || isVideoHistoryUrl(item.generated_image_url);
+              const isAnalyze = item.media_type === "analyze";
+              const isVideo = !isAnalyze && (item.media_type === "video" || isVideoHistoryUrl(item.generated_image_url));
 
               return (
               <article key={item.id} style={{ ...panelStyle, padding: 0, overflow: "hidden" }}>
                 <div style={{ display: "block", aspectRatio: "3 / 4", background: "#111", overflow: "hidden" }}>
                   {!hasMedia ? (
                     <div style={{ width: "100%", height: "100%", display: "flex", alignItems: "center", justifyContent: "center", color: "#aaa", fontSize: 12, padding: 16, textAlign: "center" }}>
-                      メディアURL未保存
+                      {isAnalyze ? "解析画像のサムネイルなし" : "メディアURL未保存"}
                     </div>
                   ) : isVideo ? (
                     <video src={item.generated_image_url} controls muted playsInline style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }} />
@@ -217,9 +222,22 @@ export default function AdminPage() {
                       {shopEmailMap.get(item.shop_id) ?? item.shop_id.slice(0, 12) + "…"}
                     </div>
                   )}
+                  {isAnalyze && (
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginBottom: 6 }}>
+                      <span style={{ fontSize: 10, fontWeight: 600, padding: "2px 8px", borderRadius: 999, background: "#3a4a6f", color: "#fff" }}>AI解析</span>
+                      <span style={{ fontSize: 10, fontWeight: 600, padding: "2px 8px", borderRadius: 999, background: item.analyze_mode === "spicy" ? "#8a2d5a" : "#6f5310", color: "#fff" }}>
+                        {item.analyze_mode === "spicy" ? "Spicy" : "通常"}
+                      </span>
+                    </div>
+                  )}
                   <div style={{ color: "#171717", fontSize: 12, lineHeight: 1.6, minHeight: 42, display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden" }}>
                     {item.prompt || "プロンプトなし"}
                   </div>
+                  {isAnalyze && item.analyze_i2i_prompt ? (
+                    <div style={{ color: "#4e4a43", fontSize: 11, lineHeight: 1.6, marginTop: 6, display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden" }}>
+                      <span style={{ fontWeight: 600, color: "#4a3a28" }}>i2i 向け: </span>{item.analyze_i2i_prompt}
+                    </div>
+                  ) : null}
                   <div style={{ color: "#6a6258", fontSize: 10, lineHeight: 1.6, marginTop: 8 }}>
                     <div>
                       {item.credits_used ?? 1} credit
