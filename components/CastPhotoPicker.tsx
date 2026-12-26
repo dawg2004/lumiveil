@@ -9,6 +9,17 @@ export type CastPickerCast = {
   photos: string[];
 };
 
+/** 選択シートに出す★お気に入り履歴 */
+export type FavoritePickerItem = {
+  id: string;
+  url: string;
+  mediaType: "image" | "video" | "analyze";
+  prompt: string | null;
+  createdAt: string;
+};
+
+type Source = "device" | "cast" | "favorite";
+
 type Props = {
   open: boolean;
   /** 見出し（例: 元画像を選ぶ） */
@@ -22,10 +33,17 @@ type Props = {
   initialCastId?: string | null;
   /** 「端末から選択」を押したとき（呼び出し側で hidden input を click する） */
   onPickDevice: () => void;
-  /** キャスト写真を選んだとき。URL とキャスト名を渡す */
+  /** キャスト写真・★お気に入り履歴を選んだとき。URL と表示名を渡す */
   onPickCastPhotos: (items: { url: string; castName: string }[]) => void;
   onClose: () => void;
   busy?: boolean;
+  /** ★ お気に入り履歴（指定すると「★ お気に入り」タブを表示する） */
+  favorites?: FavoritePickerItem[];
+  favoritesLoading?: boolean;
+  /** お気に入りタブに出す種類。video なら★お気に入り動画 */
+  favoriteMedia?: "image" | "video";
+  /** シートを開いたとき（お気に入りの読み込み直し用） */
+  onOpen?: () => void;
 };
 
 const chipBase: CSSProperties = {
@@ -42,9 +60,15 @@ const chipBase: CSSProperties = {
   whiteSpace: "nowrap",
 };
 
+function formatDate(value: string) {
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleString("ja-JP", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
+}
+
 /**
  * 「画像を選択する」を押したときに開く選択シート。
- * 「端末から選択」と「登録キャストの写真」を同じ場所から選べる。
+ * 「端末から選択」「登録キャストの写真」「★ お気に入り履歴」を同じ場所から選べる。
  */
 export function CastPhotoPicker({
   open,
@@ -57,10 +81,16 @@ export function CastPhotoPicker({
   onPickCastPhotos,
   onClose,
   busy = false,
+  favorites,
+  favoritesLoading = false,
+  favoriteMedia = "image",
+  onOpen,
 }: Props) {
   const [mounted, setMounted] = useState(false);
   const [castId, setCastId] = useState<string | null>(null);
   const [selected, setSelected] = useState<{ url: string; castName: string }[]>([]);
+  const [source, setSource] = useState<Source>("cast");
+  const hasFavoritesTab = favorites !== undefined;
 
   useEffect(() => setMounted(true), []);
 
@@ -70,6 +100,9 @@ export function CastPhotoPicker({
     const initial = initialCastId && withPhotos.some(c => c.id === initialCastId) ? initialCastId : withPhotos[0]?.id ?? null;
     setCastId(initial);
     setSelected([]);
+    setSource(favoriteMedia === "video" ? "favorite" : "cast");
+    onOpen?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, initialCastId, casts]);
 
   useEffect(() => {
@@ -89,8 +122,15 @@ export function CastPhotoPicker({
   const visibleCasts = useMemo(() => casts.filter(c => c.photos.length > 0), [casts]);
   const activeCast = visibleCasts.find(c => c.id === castId) ?? null;
   const limit = multiple ? Math.max(1, maxPick) : 1;
+  const favoriteItems = useMemo(() => {
+    const list = favorites ?? [];
+    if (favoriteMedia === "video") return list.filter(f => f.mediaType === "video" && f.url);
+    return list.filter(f => f.mediaType !== "video" && f.url);
+  }, [favorites, favoriteMedia]);
 
   if (!open || !mounted) return null;
+
+  const favLabel = favoriteMedia === "video" ? "★ お気に入り動画" : "★ お気に入り";
 
   const toggle = (url: string, castName: string) => {
     if (busy) return;
@@ -104,6 +144,48 @@ export function CastPhotoPicker({
       return [...cur, { url, castName }];
     });
   };
+
+  const tabStyle = (active: boolean): CSSProperties => ({
+    flex: "1 1 0",
+    minHeight: 40,
+    padding: "6px 8px",
+    borderRadius: 8,
+    border: active ? "1px solid #3a3028" : "1px solid #a89e8e",
+    background: active ? "#3a3028" : "rgba(0,0,0,0.04)",
+    color: active ? "#f5f0e8" : "#111",
+    fontSize: 12,
+    fontWeight: active ? 650 : 500,
+    cursor: "pointer",
+    fontFamily: "inherit",
+    whiteSpace: "nowrap",
+  });
+
+  const confirmBar = multiple ? (
+    <div style={{ display: "flex", alignItems: "center", gap: 10, marginTop: 12 }}>
+      <div style={{ flex: 1, fontSize: 12, color: "#5f5648" }}>
+        {selected.length} / {limit}{favoriteMedia === "video" && source === "favorite" ? "本" : "枚"}選択中（タップで選択・解除）
+      </div>
+      <button
+        type="button"
+        disabled={busy || selected.length === 0}
+        onClick={() => onPickCastPhotos(selected)}
+        style={{
+          minHeight: 44,
+          padding: "0 18px",
+          borderRadius: 8,
+          border: "none",
+          background: busy || selected.length === 0 ? "#8a8378" : "#283a30",
+          color: "#f5f0e8",
+          fontWeight: 600,
+          fontSize: 13,
+          cursor: busy || selected.length === 0 ? "not-allowed" : "pointer",
+          fontFamily: "inherit",
+        }}
+      >
+        {busy ? "読み込み中..." : source === "favorite" ? "選んだお気に入りを追加" : "選んだ写真を追加"}
+      </button>
+    </div>
+  ) : null;
 
   return createPortal(
     <div
@@ -158,94 +240,188 @@ export function CastPhotoPicker({
           </button>
         </div>
 
-        <button
-          type="button"
-          disabled={busy}
-          onClick={onPickDevice}
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            gap: 8,
-            width: "100%",
-            minHeight: 48,
-            borderRadius: 10,
-            background: "#b0a898",
-            border: "1px solid #a89e8e",
-            color: "#111",
-            fontWeight: 600,
-            fontSize: 14,
-            cursor: busy ? "not-allowed" : "pointer",
-            fontFamily: "inherit",
-          }}
-        >
-          📁 端末から選択
-        </button>
-
-        <div style={{ display: "flex", alignItems: "center", gap: 10, margin: "14px 0 10px" }}>
-          <div style={{ flex: 1, height: 1, background: "rgba(0,0,0,0.15)" }} />
-          <div style={{ fontSize: 12, color: "#5f5648", fontWeight: 600 }}>👤 登録キャストから選ぶ</div>
-          <div style={{ flex: 1, height: 1, background: "rgba(0,0,0,0.15)" }} />
-        </div>
-
-        {visibleCasts.length === 0 ? (
-          <div style={{ padding: "18px 12px", borderRadius: 10, border: "1px dashed #9b927f", textAlign: "center", fontSize: 13, color: "#5f5648" }}>
-            写真のある登録キャストはまだありません。「キャスト登録」タブで登録すると、ここから選べます。
+        {hasFavoritesTab && (
+          <div role="tablist" aria-label="画像の選び方" style={{ display: "flex", gap: 6, marginBottom: 12 }}>
+            <button type="button" role="tab" aria-selected={source === "device"} onClick={() => setSource("device")} style={tabStyle(source === "device")}>
+              📁 端末から選ぶ
+            </button>
+            {favoriteMedia !== "video" && (
+              <button type="button" role="tab" aria-selected={source === "cast"} onClick={() => setSource("cast")} style={tabStyle(source === "cast")}>
+                👤 登録キャスト
+              </button>
+            )}
+            <button type="button" role="tab" aria-selected={source === "favorite"} onClick={() => setSource("favorite")} style={tabStyle(source === "favorite")}>
+              {favLabel}（{favoriteItems.length}）
+            </button>
           </div>
-        ) : (
-          <>
-            <div style={{ display: "flex", gap: 8, overflowX: "auto", paddingBottom: 6, WebkitOverflowScrolling: "touch" }}>
-              {visibleCasts.map(c => {
-                const active = c.id === castId;
-                return (
-                  <button
-                    key={c.id}
-                    type="button"
-                    onClick={() => setCastId(c.id)}
-                    style={{
-                      ...chipBase,
-                      background: active ? "#3a3028" : chipBase.background,
-                      color: active ? "#f5f0e8" : "#111",
-                      borderColor: active ? "#3a3028" : "#a89e8e",
-                      fontWeight: active ? 650 : 500,
-                    }}
-                  >
-                    {c.name || "（名前なし）"}（{c.photos.length}）
-                  </button>
-                );
-              })}
-            </div>
+        )}
 
-            {activeCast && (
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(96px, 1fr))", gap: 8, marginTop: 8 }}>
-                {activeCast.photos.map((url, i) => {
-                  const order = selected.findIndex(s => s.url === url);
+        {(!hasFavoritesTab || source === "device") && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={onPickDevice}
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: 8,
+              width: "100%",
+              minHeight: 48,
+              borderRadius: 10,
+              background: "#b0a898",
+              border: "1px solid #a89e8e",
+              color: "#111",
+              fontWeight: 600,
+              fontSize: 14,
+              cursor: busy ? "not-allowed" : "pointer",
+              fontFamily: "inherit",
+            }}
+          >
+            📁 端末から選択
+          </button>
+        )}
+
+        {(!hasFavoritesTab || source === "cast") && (
+          <>
+            {!hasFavoritesTab && (
+              <div style={{ display: "flex", alignItems: "center", gap: 10, margin: "14px 0 10px" }}>
+                <div style={{ flex: 1, height: 1, background: "rgba(0,0,0,0.15)" }} />
+                <div style={{ fontSize: 12, color: "#5f5648", fontWeight: 600 }}>👤 登録キャストから選ぶ</div>
+                <div style={{ flex: 1, height: 1, background: "rgba(0,0,0,0.15)" }} />
+              </div>
+            )}
+
+            {visibleCasts.length === 0 ? (
+              <div style={{ padding: "18px 12px", borderRadius: 10, border: "1px dashed #9b927f", textAlign: "center", fontSize: 13, color: "#5f5648" }}>
+                写真のある登録キャストはまだありません。「キャスト登録」タブで登録すると、ここから選べます。
+              </div>
+            ) : (
+              <>
+                <div style={{ display: "flex", gap: 8, overflowX: "auto", paddingBottom: 6, WebkitOverflowScrolling: "touch" }}>
+                  {visibleCasts.map(c => {
+                    const active = c.id === castId;
+                    return (
+                      <button
+                        key={c.id}
+                        type="button"
+                        onClick={() => setCastId(c.id)}
+                        style={{
+                          ...chipBase,
+                          background: active ? "#3a3028" : chipBase.background,
+                          color: active ? "#f5f0e8" : "#111",
+                          borderColor: active ? "#3a3028" : "#a89e8e",
+                          fontWeight: active ? 650 : 500,
+                        }}
+                      >
+                        {c.name || "（名前なし）"}（{c.photos.length}）
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {activeCast && (
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(96px, 1fr))", gap: 8, marginTop: 8 }}>
+                    {activeCast.photos.map((url, i) => {
+                      const order = selected.findIndex(s => s.url === url);
+                      const isSel = order >= 0;
+                      return (
+                        <button
+                          key={url}
+                          type="button"
+                          disabled={busy}
+                          onClick={() => toggle(url, activeCast.name)}
+                          aria-label={`${activeCast.name} の写真 ${i + 1} を選ぶ`}
+                          style={{
+                            position: "relative",
+                            padding: 0,
+                            aspectRatio: "1 / 1",
+                            borderRadius: 10,
+                            overflow: "hidden",
+                            background: "#111",
+                            border: isSel ? "3px solid #b84242" : "1px solid #a89e8e",
+                            cursor: busy ? "wait" : "pointer",
+                          }}
+                        >
+                          {/* eslint-disable-next-line @next/next/no-img-element */}
+                          <img src={url} alt={`${activeCast.name} ${i + 1}`} loading="lazy" style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }} />
+                          {i === 0 && (
+                            <span style={{ position: "absolute", left: 4, top: 4, fontSize: 10, background: "rgba(0,0,0,0.65)", color: "#fff", borderRadius: 4, padding: "1px 5px" }}>
+                              メイン
+                            </span>
+                          )}
+                          {isSel && (
+                            <span style={{ position: "absolute", right: 4, top: 4, minWidth: 22, height: 22, borderRadius: 11, background: "#b84242", color: "#fff", fontSize: 12, lineHeight: "22px", textAlign: "center", padding: "0 4px" }}>
+                              {order + 1}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {confirmBar}
+                {busy && !multiple && (
+                  <div style={{ marginTop: 10, fontSize: 12, color: "#5f5648", textAlign: "center" }}>写真を読み込み中...</div>
+                )}
+              </>
+            )}
+          </>
+        )}
+
+        {hasFavoritesTab && source === "favorite" && (
+          <>
+            {favoritesLoading && favoriteItems.length === 0 ? (
+              <div style={{ padding: "24px 12px", textAlign: "center", fontSize: 13, color: "#5f5648" }}>★ お気に入りを読み込み中...</div>
+            ) : favoriteItems.length === 0 ? (
+              <div style={{ padding: "18px 12px", borderRadius: 10, border: "1px dashed #9b927f", textAlign: "center", fontSize: 13, color: "#5f5648", lineHeight: 1.7 }}>
+                {favoriteMedia === "video"
+                  ? "履歴タブで動画に★お気に入りを付けると、ここからすぐ選べます"
+                  : "履歴タブで画像に★お気に入りを付けると、ここからすぐ選べます"}
+              </div>
+            ) : (
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(104px, 1fr))", gap: 8 }}>
+                {favoriteItems.map((f, i) => {
+                  const order = selected.findIndex(s => s.url === f.url);
                   const isSel = order >= 0;
+                  const label = "★ お気に入り";
                   return (
                     <button
-                      key={url}
+                      key={f.id}
                       type="button"
                       disabled={busy}
-                      onClick={() => toggle(url, activeCast.name)}
-                      aria-label={`${activeCast.name} の写真 ${i + 1} を選ぶ`}
+                      onClick={() => toggle(f.url, label)}
+                      aria-label={`★ お気に入り ${i + 1} を選ぶ`}
                       style={{
                         position: "relative",
                         padding: 0,
-                        aspectRatio: "1 / 1",
                         borderRadius: 10,
                         overflow: "hidden",
                         background: "#111",
-                        border: isSel ? "3px solid #b84242" : "1px solid #a89e8e",
+                        border: isSel ? "3px solid #c9a84c" : "1px solid #a89e8e",
                         cursor: busy ? "wait" : "pointer",
+                        textAlign: "left",
+                        fontFamily: "inherit",
                       }}
                     >
-                      {/* eslint-disable-next-line @next/next/no-img-element */}
-                      <img src={url} alt={`${activeCast.name} ${i + 1}`} loading="lazy" style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }} />
-                      {i === 0 && (
-                        <span style={{ position: "absolute", left: 4, top: 4, fontSize: 10, background: "rgba(0,0,0,0.65)", color: "#fff", borderRadius: 4, padding: "1px 5px" }}>
-                          メイン
+                      <span style={{ display: "block", aspectRatio: "1 / 1", background: "#111" }}>
+                        {f.mediaType === "video" ? (
+                          <video src={f.url} muted playsInline preload="metadata" style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }} />
+                        ) : (
+                          // eslint-disable-next-line @next/next/no-img-element
+                          <img src={f.url} alt="" loading="lazy" style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }} />
+                        )}
+                      </span>
+                      <span style={{ display: "block", padding: "4px 6px 5px", background: "#f3eee4", color: "#3a3028" }}>
+                        <span style={{ display: "block", fontSize: 10, color: "#6a6258" }}>
+                          {formatDate(f.createdAt)}{f.mediaType === "analyze" ? " · AI解析" : f.mediaType === "video" ? " · 動画" : ""}
                         </span>
-                      )}
+                        <span style={{ display: "block", fontSize: 10, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {(f.prompt ?? "").replace(/\s+/g, " ").trim() || "（プロンプトなし）"}
+                        </span>
+                      </span>
+                      <span style={{ position: "absolute", left: 4, top: 4, fontSize: 11, background: "rgba(0,0,0,0.65)", color: "#f0c95a", borderRadius: 4, padding: "0 5px" }}>★</span>
                       {isSel && (
                         <span style={{ position: "absolute", right: 4, top: 4, minWidth: 22, height: 22, borderRadius: 11, background: "#b84242", color: "#fff", fontSize: 12, lineHeight: "22px", textAlign: "center", padding: "0 4px" }}>
                           {order + 1}
@@ -256,35 +432,9 @@ export function CastPhotoPicker({
                 })}
               </div>
             )}
-
-            {multiple && (
-              <div style={{ display: "flex", alignItems: "center", gap: 10, marginTop: 12 }}>
-                <div style={{ flex: 1, fontSize: 12, color: "#5f5648" }}>
-                  {selected.length} / {limit}枚選択中（タップで選択・解除）
-                </div>
-                <button
-                  type="button"
-                  disabled={busy || selected.length === 0}
-                  onClick={() => onPickCastPhotos(selected)}
-                  style={{
-                    minHeight: 44,
-                    padding: "0 18px",
-                    borderRadius: 8,
-                    border: "none",
-                    background: busy || selected.length === 0 ? "#8a8378" : "#283a30",
-                    color: "#f5f0e8",
-                    fontWeight: 600,
-                    fontSize: 13,
-                    cursor: busy || selected.length === 0 ? "not-allowed" : "pointer",
-                    fontFamily: "inherit",
-                  }}
-                >
-                  {busy ? "読み込み中..." : "選んだ写真を追加"}
-                </button>
-              </div>
-            )}
+            {confirmBar}
             {busy && !multiple && (
-              <div style={{ marginTop: 10, fontSize: 12, color: "#5f5648", textAlign: "center" }}>写真を読み込み中...</div>
+              <div style={{ marginTop: 10, fontSize: 12, color: "#5f5648", textAlign: "center" }}>読み込み中...</div>
             )}
           </>
         )}

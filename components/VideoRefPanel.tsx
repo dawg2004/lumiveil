@@ -102,6 +102,11 @@ type Props = {
   onPromoteImage: (index: number) => void;
   /** 指定すると「参照画像を追加」で端末のファイル選択ではなく、この選択シート（端末／登録キャスト）を開く */
   onRequestAddImages?: () => void;
+  /** 指定すると「参照動画を追加」の横に★お気に入り動画から選ぶボタンを出す */
+  onRequestAddVideos?: () => void;
+  /** 選択シートから渡された参照動画 */
+  incomingVideos?: { files: File[]; nonce: number } | null;
+  onIncomingVideosConsumed?: () => void;
 };
 
 const thumbBox: CSSProperties = {
@@ -149,6 +154,7 @@ export function VideoRefPanel({
   mainImage, extraImages, refVideos, disabled, message, onMessage,
   onExtraImagesChange, onRefVideosChange, onPromoteImage,
   refAudios, onRefAudiosChange, onRequestAddImages,
+  onRequestAddVideos, incomingVideos, onIncomingVideosConsumed,
 }: Props) {
   const imageInput = useRef<HTMLInputElement>(null);
   const videoInput = useRef<HTMLInputElement>(null);
@@ -179,7 +185,7 @@ export function VideoRefPanel({
     onMessage(errors.join("\n"));
   };
 
-  const addVideos = async (list: FileList | null) => {
+  const addVideos = async (list: FileList | File[] | null) => {
     if (!list || list.length === 0) return;
     const incoming = Array.from(list);
     const errors: string[] = [];
@@ -271,6 +277,13 @@ export function VideoRefPanel({
     onRefVideosChange(refVideos.filter(v => v.id !== id));
   };
 
+  useEffect(() => {
+    if (!incomingVideos || incomingVideos.files.length === 0) return;
+    void addVideos(incomingVideos.files);
+    onIncomingVideosConsumed?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [incomingVideos?.nonce]);
+
   return (
     <div style={{ marginTop: 18, paddingTop: 14, borderTop: "1px solid rgba(0,0,0,0.12)" }}>
       <div style={{ fontSize: 10, color: "#444", marginBottom: 7, letterSpacing: "0.05em", fontWeight: 500 }}>
@@ -352,6 +365,7 @@ export function VideoRefPanel({
       )}
       <input
         ref={videoInput}
+        id="video-ref-video-file"
         type="file"
         accept="video/mp4,video/quicktime,.mp4,.mov"
         multiple
@@ -366,6 +380,16 @@ export function VideoRefPanel({
       >
         ＋ 参照動画を追加（あと{MAX_REF_VIDEOS - refVideos.length}本）
       </button>
+      {onRequestAddVideos && (
+        <button
+          type="button"
+          disabled={disabled || refVideos.length >= MAX_REF_VIDEOS}
+          onClick={onRequestAddVideos}
+          style={{ ...addBtn, marginTop: 6, opacity: disabled || refVideos.length >= MAX_REF_VIDEOS ? 0.5 : 1 }}
+        >
+          ★ お気に入り動画から選ぶ
+        </button>
+      )}
       {refVideos.length > 0 && (
         <div style={{ marginTop: 6, fontSize: 11, color: "#6a6258" }}>
           参照動画の合計 {totalVideoSec.toFixed(1)} / {MAX_REF_VIDEO_TOTAL_SEC}秒 → 課金対象は {Math.min(WAN_INPUT_VIDEO_BILLABLE_CAP_SEC, Math.ceil(totalVideoSec))}秒

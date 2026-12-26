@@ -2,6 +2,13 @@ import { NextRequest, NextResponse } from "next/server";
 import { createClient, type SupabaseClient, type User } from "@supabase/supabase-js";
 import { createServerSupabaseClient } from "@/lib/supabase-server";
 import { readVideoHistoryParams } from "@/lib/video-history-settings";
+import {
+  encodeHistoryFavorite,
+  historyShopIds,
+  isHistoryId,
+  loadFavoriteHistoryItems,
+  loadHistoryFavoriteRows,
+} from "@/lib/history-favorites";
 
 const DEFAULT_PAGE_SIZE = 500;
 const HISTORY_PREFIX = "LUMIVEIL_HISTORY::";
@@ -68,6 +75,13 @@ export async function GET(req: NextRequest) {
     }
 
     const searchParams = req.nextUrl.searchParams;
+
+    // ★ お気に入りにした履歴だけを返す（ページをまたいで全件。選択シートや「★ お気に入り」絞り込み用）
+    if (searchParams.get("favorites") === "1") {
+      const { items, favoriteIds } = await loadFavoriteHistoryItems(client, user.id);
+      return NextResponse.json({ history: items, favoriteIds, total: items.length });
+    }
+
     const page = Math.max(1, parseInt(searchParams.get("page") ?? "1", 10));
     const pageSize = Math.max(1, Math.min(500, parseInt(searchParams.get("pageSize") ?? String(DEFAULT_PAGE_SIZE), 10)));
     const offset = (page - 1) * pageSize;
@@ -95,6 +109,13 @@ export async function GET(req: NextRequest) {
       throw new Error(error.message);
     }
 
+    let favoriteIds = new Set<string>();
+    try {
+      favoriteIds = new Set((await loadHistoryFavoriteRows(client, user.id)).keys());
+    } catch (favError) {
+      console.error("history favorites load failed", favError instanceof Error ? favError.message : favError);
+    }
+
     const history = (data ?? []).map((item: any) => {
       const parsed = parseHistoryPrompt(item.prompt);
       const imageUrls = Array.isArray(item.image_urls) ? item.image_urls : [];
@@ -110,6 +131,7 @@ export async function GET(req: NextRequest) {
 
       return {
         id: item.id,
+        is_favorite: favoriteIds.has(String(item.id).toLowerCase()),
         avatar_id: item.avatar_id,
         prompt: parsed.prompt,
         generated_image_url: generatedImageUrl,
@@ -136,7 +158,7 @@ export async function GET(req: NextRequest) {
       };
     });
 
-    return NextResponse.json({ history, total: count ?? 0, page, pageSize });
+    return NextResponse.json({ history, favoriteIds: Array.from(favoriteIds), total: count ?? 0, page, pageSize });
   } catch (error) {
     const message = error instanceof Error ? error.message : "履歴を取得できませんでした";
     console.error("history fetch failed", message);
@@ -250,10 +272,83 @@ export async function DELETE(req: NextRequest) {
       throw new Error(error.message);
     }
 
-    return NextResponse.json({ success: true, deletedIds: (data ?? []).map((item: any) => item.id) });
+    const deletedIds = (data ?? []).map((item: any) => String(item.id));
+
+    // 削除した履歴の★お気に入り行も片付ける（失敗しても削除自体は成功扱い）
+    try {
+      if (deletedIds.length > 0) {
+        const favRows = await loadHistoryFavoriteRows(client, user.id);
+        const rowIds = deletedIds.flatMap(hid => favRows.get(hid.toLowerCase()) ?? []);
+        if (rowIds.length > 0) {
+          await client.from("prompt_favorites").delete().in("id", rowIds).eq("user_id", user.id);
+        }
+      }
+    } catch (cleanupError) {
+      console.error("history favorite cleanup failed", cleanupError instanceof Error ? cleanupError.message : cleanupError);
+    }
+
+    return NextResponse.json({ success: true, deletedIds });
   } catch (error) {
     const message = error instanceof Error ? error.message : "履歴の削除に失敗しました";
     console.error("history delete failed", message);
     return NextResponse.json({ error: message }, { status: 500 });
   }
 }
+
+/**
+ * 履歴アイテムの★お気に入りを切り替える。
+ * body: { id: 履歴ID, favorite?: boolean }  favorite 省略時は切り替え。
+ * 保存先は既存の prompt_favorites（"__history_fav__:<履歴ID>" の行）。
+ */
+export async function PATCH(req: NextRequest) {
+  try {
+    const { user, client } = await getAuthenticatedContext(req);
+    if (!user) {
+      return NextResponse.json({ error: "ログイン状態が切れています。もう一度ログインしてください。" }, { status: 401 });
+    }
+    const body = await req.json().catch(() => ({}));
+    const id = typeof body?.id === "string" ? body.id.trim().toLowerCase() : "";
+    if (!isHistoryId(id)) {
+      return NextResponse.json({ error: "履歴IDが不正です。" }, { status: 400 });
+    }
+
+    const shopIds = await historyShopIds(client, user.id);
+    const { data: owned, error: ownError } = await client
+      .from("generation_history")
+      .select("id")
+      .eq("id", id)
+      .in("shop_id", shopIds)
+      .maybeSingle();
+    if (ownError) throw new Error(ownError.message);
+    if (!owned) {
+      return NextResponse.json({ error: "履歴が見つかりません。" }, { status: 404 });
+    }
+
+    const rows = await loadHistoryFavoriteRows(client, user.id);
+    const existing = rows.get(id) ?? [];
+    const want = typeof body?.favorite === "boolean" ? body.favorite : existing.length === 0;
+
+    if (want) {
+      if (existing.length === 0) {
+        const { error } = await client
+          .from("prompt_favorites")
+          .insert({ user_id: user.id, prompt: encodeHistoryFavorite(id) });
+        if (error) throw new Error(error.message);
+      }
+    } else if (existing.length > 0) {
+      const { error } = await client
+        .from("prompt_favorites")
+        .delete()
+        .in("id", existing)
+        .eq("user_id", user.id);
+      if (error) throw new Error(error.message);
+    }
+
+    return NextResponse.json({ id, is_favorite: want });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "お気に入りを更新できませんでした";
+    console.error("history favorite toggle failed", message);
+    return NextResponse.json({ error: message }, { status: 500 });
+  }
+}
+

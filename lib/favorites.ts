@@ -90,6 +90,8 @@ export function sanitizePresetData(input: unknown): VideoPresetData | null {
 
 /** prompt 列の保存内容から種類を判定する */
 export function decodeFavorite(stored: string): DecodedFavorite | null {
+  // 履歴アイテムの★お気に入り（__history_fav__:<履歴ID>）はプロンプトではないので除外する
+  if (stored.startsWith("__history_fav__:")) return null;
   if (stored.startsWith(VIDEO_PRESET_TAG)) {
     try {
       const preset = sanitizePresetData(JSON.parse(stored.slice(VIDEO_PRESET_TAG.length)));
