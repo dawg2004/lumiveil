@@ -1654,6 +1654,86 @@ export default function Home() {
     input?.click();
   }, [avatarAddTargetId]);
 
+  // 選択シートの「端末から選ぶ」で選ばれたファイルを、各メニューの端末アップロードと同じ処理に渡す
+  const applyDevicePickerFiles = useCallback(
+    async (target: CastPickerTarget, files: File[]) => {
+      if (files.length === 0) return;
+      setCastPicker(null);
+      const first = files[0];
+      const toFileList = (list: File[]) => {
+        const dt = new DataTransfer();
+        list.forEach(f => dt.items.add(f));
+        return dt.files;
+      };
+      if (target === "edit") {
+        handleEditUpload(first);
+      } else if (target === "edit-ref") {
+        addEditRefFiles(files);
+      } else if (target === "video") {
+        handleVideoUpload(first);
+      } else if (target === "video-end") {
+        const err = validateRefFile("image", first);
+        if (err) {
+          setVideoFrameMessage(err);
+        } else {
+          setVideoFrameMessage("");
+          setVideoEndImage(first);
+        }
+      } else if (target === "faceswap-face") {
+        setFaceFile(first);
+        setFaceSrc(URL.createObjectURL(first));
+        setFaceswapResult(null); setFaceswapResults([]); setFaceswapLightbox(null);
+        setFaceswapStatus("");
+      } else if (target === "faceswap-body") {
+        setTargetFile(first);
+        setTargetSrc(URL.createObjectURL(first));
+        setFaceswapResult(null); setFaceswapResults([]); setFaceswapLightbox(null);
+        setFaceswapStatus("");
+      } else if (target === "generate") {
+        handleBgUpload(first);
+      } else if (target === "generate-bg") {
+        handleBgBackgroundUpload(first);
+      } else if (target === "analyze") {
+        setAnalyzeFile(first);
+        setAnalyzeSrc(URL.createObjectURL(first));
+        setAnalyzePrompt("");
+        setAnalyzePromptJa("");
+        setAnalyzeI2iPrompt("");
+        setAnalyzeI2iPromptJa("");
+        setAnalyzeDone(false);
+        setAnalyzeResult(null);
+        setAnalyzeStatus("");
+      } else if (target === "mosaic") {
+        void handleMosaicUpload(first);
+      } else if (target === "avatar") {
+        handleAvatarFiles(toFileList(files));
+      } else if (target === "avatar-add") {
+        const avatar = avatars.find(a => a.id === avatarAddTargetId);
+        if (avatar) await addCastPhotos(avatar, toFileList(files));
+      } else if (target === "step-source" || target === "step-bg") {
+        setStepPicked({ slot: target === "step-bg" ? "background" : "source", file: first, nonce: Date.now() });
+      } else if (target === "video-ref-video") {
+        setVideoPickedRefVideos({ files, nonce: Date.now() });
+      } else if (target === "video-ref") {
+        const maxExtra = MAX_REF_IMAGES - 1;
+        const errors: string[] = [];
+        const accepted: File[] = [];
+        for (const f of files) {
+          const err = validateRefFile("image", f);
+          if (err) errors.push(err);
+          else accepted.push(f);
+        }
+        const room = maxExtra - videoExtraImages.length;
+        if (accepted.length > room) {
+          errors.push("参照画像は元画像を含めて最大" + MAX_REF_IMAGES + "枚です。" + Math.max(0, room) + "枚だけ追加しました。");
+        }
+        if (accepted.length > 0 && room > 0) setVideoExtraImages([...videoExtraImages, ...accepted.slice(0, room)]);
+        setVideoRefMessage(errors.join("\n"));
+      }
+    },
+    [addCastPhotos, addEditRefFiles, avatarAddTargetId, avatars, handleAvatarFiles, handleBgBackgroundUpload, handleBgUpload, handleEditUpload, handleMosaicUpload, handleVideoUpload, videoExtraImages]
+  );
+
   // 選択シートで登録キャストの写真を選んだとき：File に変換して、端末から選んだときと同じ処理に渡す
   const applyCastPickerPhotos = useCallback(
     async (items: { url: string; castName: string }[]) => {
@@ -3874,6 +3954,25 @@ export default function Home() {
                               </div>
                             )}
                           </div>
+                          {/* 写真のすぐ下に置く、分かりやすい★お気に入りボタン（各メニューの「★ お気に入り」から選べるようになる） */}
+                          <button
+                            type="button"
+                            aria-pressed={Boolean(item.is_favorite)}
+                            aria-label={item.is_favorite ? "この履歴のお気に入りを外す" : "この履歴をお気に入りにする"}
+                            disabled={historyFavoriteBusyId === item.id}
+                            onClick={() => void toggleHistoryFavorite(item)}
+                            style={{
+                              display: "flex", alignItems: "center", justifyContent: "center", gap: 6,
+                              width: "calc(100% - 20px)", margin: "10px 10px 0", minHeight: 40,
+                              borderRadius: 8, fontSize: 13, fontWeight: 700, fontFamily: "inherit",
+                              cursor: historyFavoriteBusyId === item.id ? "wait" : "pointer",
+                              background: item.is_favorite ? "#c9a84c" : "rgba(201,168,76,0.12)",
+                              color: item.is_favorite ? "#2a2110" : "#6b5316",
+                              border: item.is_favorite ? "1px solid #a8862f" : "1px solid #c9a84c",
+                            }}
+                          >
+                            {historyFavoriteBusyId === item.id ? "更新中..." : item.is_favorite ? "★ お気に入り済み（タップで解除）" : "☆ この" + (isVideo ? "動画" : "写真") + "をお気に入りにする"}
+                          </button>
                           <div style={{ padding: 12 }}>
                             <div style={{ fontSize: 11, color: "#6a6258", marginBottom: 6 }}>
                               {new Date(item.created_at).toLocaleString("ja-JP", { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" })}
@@ -4015,6 +4114,25 @@ export default function Home() {
                           </a>
                         )}
                       </div>
+                      {/* 写真のすぐ下に置く、分かりやすい★お気に入りボタン（各メニューの「★ お気に入り」から選べるようになる） */}
+                      <button
+                        type="button"
+                        aria-pressed={Boolean(item.is_favorite)}
+                        aria-label={item.is_favorite ? "この履歴のお気に入りを外す" : "この履歴をお気に入りにする"}
+                        disabled={historyFavoriteBusyId === item.id}
+                        onClick={() => void toggleHistoryFavorite(item)}
+                        style={{
+                          display: "flex", alignItems: "center", justifyContent: "center", gap: 6,
+                          width: "calc(100% - 20px)", margin: "10px 10px 0", minHeight: 40,
+                          borderRadius: 8, fontSize: 13, fontWeight: 700, fontFamily: "inherit",
+                          cursor: historyFavoriteBusyId === item.id ? "wait" : "pointer",
+                          background: item.is_favorite ? "#c9a84c" : "rgba(201,168,76,0.12)",
+                          color: item.is_favorite ? "#2a2110" : "#6b5316",
+                          border: item.is_favorite ? "1px solid #a8862f" : "1px solid #c9a84c",
+                        }}
+                      >
+                        {historyFavoriteBusyId === item.id ? "更新中..." : item.is_favorite ? "★ お気に入り済み（タップで解除）" : "☆ この" + (isVideo ? "動画" : "写真") + "をお気に入りにする"}
+                      </button>
                       <div style={{ padding: 12 }}>
                         <div style={{ fontSize: 11, color: "#6a6258", marginBottom: 8 }}>
                           {new Date(item.created_at).toLocaleString("ja-JP", {
@@ -5605,6 +5723,8 @@ export default function Home() {
                         background: "rgba(0,0,0,0.06)",
                         borderRadius: 8,
                         padding: "8px 12px",
+                        overflowWrap: "anywhere",
+                        wordBreak: "break-word",
                       }}
                     >
                       {faceswapStatus}
@@ -6427,6 +6547,8 @@ export default function Home() {
         initialCastId={castPicker?.castId ?? null}
         busy={castPickerBusy}
         onPickDevice={() => castPicker && openDevicePickerFor(castPicker.target)}
+        onDeviceFiles={files => { if (castPicker) void applyDevicePickerFiles(castPicker.target, files); }}
+        deviceAccept={castPicker?.target === "video-ref-video" ? "video/mp4,video/quicktime,.mp4,.mov" : "image/*"}
         onPickCastPhotos={items => void applyCastPickerPhotos(items)}
         onClose={() => { if (!castPickerBusy) setCastPicker(null); }}
         favorites={favoritePickerItems}

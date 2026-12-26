@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState, type CSSProperties } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
 
 export type CastPickerCast = {
@@ -31,8 +31,15 @@ type Props = {
   maxPick?: number;
   /** 開いたときに最初に表示するキャスト */
   initialCastId?: string | null;
-  /** 「端末から選択」を押したとき（呼び出し側で hidden input を click する） */
+  /** 「端末から選択」を押したとき（onDeviceFiles が無いときのフォールバック） */
   onPickDevice: () => void;
+  /**
+   * 「端末から選ぶ」のファイル入力で選ばれたファイル。
+   * 指定すると、タブ自体が本物の <input type="file"> になり、iOS Safari でもタップで直接ファイル選択が開く。
+   */
+  onDeviceFiles?: (files: File[]) => void;
+  /** 端末から選ぶときの accept（既定は image/*） */
+  deviceAccept?: string;
   /** キャスト写真・★お気に入り履歴を選んだとき。URL と表示名を渡す */
   onPickCastPhotos: (items: { url: string; castName: string }[]) => void;
   onClose: () => void;
@@ -44,6 +51,17 @@ type Props = {
   favoriteMedia?: "image" | "video";
   /** シートを開いたとき（お気に入りの読み込み直し用） */
   onOpen?: () => void;
+};
+
+/** iOS Safari でも確実にタップできるよう display:none ではなく透明にして重ねる */
+const hiddenFileInputStyle: CSSProperties = {
+  position: "absolute",
+  inset: 0,
+  width: "100%",
+  height: "100%",
+  opacity: 0,
+  cursor: "pointer",
+  fontSize: 16,
 };
 
 const chipBase: CSSProperties = {
@@ -78,6 +96,8 @@ export function CastPhotoPicker({
   maxPick = 1,
   initialCastId = null,
   onPickDevice,
+  onDeviceFiles,
+  deviceAccept = "image/*",
   onPickCastPhotos,
   onClose,
   busy = false,
@@ -94,16 +114,22 @@ export function CastPhotoPicker({
 
   useEffect(() => setMounted(true), []);
 
+  // casts / onOpen は親の再描画ごとに新しい参照になるため、依存配列に入れると
+  // 開いている最中にタブが「登録キャスト」へ戻ってしまう。最新値は ref で参照する。
+  const castsRef = useRef(casts);
+  castsRef.current = casts;
+  const onOpenRef = useRef(onOpen);
+  onOpenRef.current = onOpen;
+
   useEffect(() => {
     if (!open) return;
-    const withPhotos = casts.filter(c => c.photos.length > 0);
+    const withPhotos = castsRef.current.filter(c => c.photos.length > 0);
     const initial = initialCastId && withPhotos.some(c => c.id === initialCastId) ? initialCastId : withPhotos[0]?.id ?? null;
     setCastId(initial);
     setSelected([]);
     setSource(favoriteMedia === "video" ? "favorite" : "cast");
-    onOpen?.();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, initialCastId, casts]);
+    onOpenRef.current?.();
+  }, [open, initialCastId, favoriteMedia]);
 
   useEffect(() => {
     if (!open) return;
@@ -242,9 +268,44 @@ export function CastPhotoPicker({
 
         {hasFavoritesTab && (
           <div role="tablist" aria-label="画像の選び方" style={{ display: "flex", gap: 6, marginBottom: 12 }}>
-            <button type="button" role="tab" aria-selected={source === "device"} onClick={() => setSource("device")} style={tabStyle(source === "device")}>
-              📁 端末から選ぶ
-            </button>
+            {onDeviceFiles ? (
+
+              <label
+
+                role="tab"
+
+                aria-selected={source === "device"}
+
+                style={{ ...tabStyle(source === "device"), position: "relative", display: "flex", alignItems: "center", justifyContent: "center", overflow: "hidden", cursor: busy ? "not-allowed" : "pointer", WebkitTapHighlightColor: "transparent" }}
+
+              >
+
+                📁 端末から選ぶ
+
+                <input
+              type="file"
+              accept={deviceAccept}
+              multiple={multiple}
+              disabled={busy}
+              aria-label="端末からファイルを選ぶ"
+              onChange={e => {
+                const files = Array.from(e.target.files ?? []);
+                e.target.value = "";
+                if (files.length > 0) onDeviceFiles(files);
+              }}
+              style={hiddenFileInputStyle}
+            />
+              </label>
+
+            ) : (
+
+              <button type="button" role="tab" aria-selected={source === "device"} onClick={() => setSource("device")} style={tabStyle(source === "device")}>
+
+                📁 端末から選ぶ
+
+              </button>
+
+            )}
             {favoriteMedia !== "video" && (
               <button type="button" role="tab" aria-selected={source === "cast"} onClick={() => setSource("cast")} style={tabStyle(source === "cast")}>
                 👤 登録キャスト
@@ -256,7 +317,43 @@ export function CastPhotoPicker({
           </div>
         )}
 
-        {(!hasFavoritesTab || source === "device") && (
+              {(!hasFavoritesTab || source === "device") && onDeviceFiles && (
+        <label
+          style={{
+            position: "relative",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: 8,
+            width: "100%",
+            minHeight: 48,
+            borderRadius: 10,
+            background: "#b0a898",
+            border: "1px solid #a89e8e",
+            color: "#111",
+            fontWeight: 600,
+            fontSize: 14,
+            cursor: busy ? "not-allowed" : "pointer",
+            fontFamily: "inherit",
+            overflow: "hidden",
+          }}
+        >
+          📁 端末から選択
+          <input
+              type="file"
+              accept={deviceAccept}
+              multiple={multiple}
+              disabled={busy}
+              aria-label="端末からファイルを選ぶ"
+              onChange={e => {
+                const files = Array.from(e.target.files ?? []);
+                e.target.value = "";
+                if (files.length > 0) onDeviceFiles(files);
+              }}
+              style={hiddenFileInputStyle}
+            />        </label>
+      )}
+      {(!hasFavoritesTab || source === "device") && !onDeviceFiles && (
           <button
             type="button"
             disabled={busy}
