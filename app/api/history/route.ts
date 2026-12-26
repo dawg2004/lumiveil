@@ -99,10 +99,14 @@ export async function GET(req: NextRequest) {
       const parsed = parseHistoryPrompt(item.prompt);
       const imageUrls = Array.isArray(item.image_urls) ? item.image_urls : [];
       const generatedImageUrl = imageUrls[0] ?? parsed.url ?? "";
-      const mediaType =
-        item?.settings?.media_type === "video" || parsed.kind === "video"
+      const isAnalyze = item?.settings?.media_type === "analyze";
+      const mediaType = isAnalyze
+        ? "analyze"
+        : item?.settings?.media_type === "video" || parsed.kind === "video"
           ? "video"
           : "image";
+      const analyzeSettings = isAnalyze ? (item.settings as Record<string, unknown>) : null;
+      const str = (value: unknown) => (typeof value === "string" ? value : "");
 
       return {
         id: item.id,
@@ -116,6 +120,19 @@ export async function GET(req: NextRequest) {
         seed: typeof item?.settings?.seed === "number" ? item.settings.seed : null,
         // 動画の生成設定（古い履歴は分かる範囲だけ。無ければ null）
         video_params: mediaType === "video" ? readVideoHistoryParams(item.settings) : null,
+        // AI解析の結果（通常 / Spicy、モデル、通常プロンプト・i2i 向けプロンプトの英日）
+        analyze_result: analyzeSettings
+          ? {
+              mode: analyzeSettings.analyze_mode === "spicy" ? "spicy" : "normal",
+              model_id: str(analyzeSettings.model_id),
+              model_label: str(analyzeSettings.model_label) || str(analyzeSettings.model_id),
+              provider: str(analyzeSettings.provider),
+              prompt_en: str(analyzeSettings.prompt_en) || str(parsed.prompt),
+              prompt_ja: str(analyzeSettings.prompt_ja),
+              i2i_prompt_en: str(analyzeSettings.i2i_prompt_en),
+              i2i_prompt_ja: str(analyzeSettings.i2i_prompt_ja),
+            }
+          : null,
       };
     });
 

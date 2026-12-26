@@ -97,14 +97,42 @@ function castPhotosOf(avatar: RegisteredAvatar): string[] {
 type CastPickerTarget = "edit" | "edit-ref" | "video" | "video-end" | "video-ref";
 // 画像編集タブで元画像に追加できるリファレンス写真の最大枚数
 const MAX_EDIT_REF_PHOTOS = 3;
+type AnalyzeHistoryResult = {
+  mode: "normal" | "spicy";
+  model_id: string;
+  model_label: string;
+  provider?: string;
+  prompt_en: string;
+  prompt_ja: string;
+  i2i_prompt_en: string;
+  i2i_prompt_ja: string;
+};
+
+type HistoryMediaFilter = "all" | "image" | "video" | "analyze";
+
+const HISTORY_MEDIA_FILTERS: Array<{ id: HistoryMediaFilter; label: string }> = [
+  { id: "all", label: "すべて" },
+  { id: "image", label: "画像" },
+  { id: "video", label: "動画" },
+  { id: "analyze", label: "AI解析" },
+];
+
+function historyItemKind(item: GenerationHistoryItem): "image" | "video" | "analyze" {
+  if (item.media_type === "analyze") return "analyze";
+  if (item.media_type === "video" || isVideoHistoryUrl(item.generated_image_url)) return "video";
+  return "image";
+}
+
 type GenerationHistoryItem = {
   id: string;
   avatar_id: string | null;
   prompt: string | null;
   generated_image_url: string;
-  media_type?: "image" | "video";
+  media_type?: "image" | "video" | "analyze";
   credits_used: number | null;
   created_at: string;
+  /** AI解析の結果（media_type === "analyze" のとき） */
+  analyze_result?: AnalyzeHistoryResult | null;
   /** 動画生成（Wan-3.0）で使ったシード */
   seed?: number | null;
   /** 動画の生成設定（古い履歴は分かる範囲だけ） */
@@ -438,6 +466,7 @@ export default function Home() {
   const [historyStatus, setHistoryStatus] = useState("");
   const [historyPage, setHistoryPage] = useState(1);
   const [historyTotal, setHistoryTotal] = useState(0);
+  const [historyMediaFilter, setHistoryMediaFilter] = useState<HistoryMediaFilter>("all");
   const HISTORY_PAGE_SIZE = 500;
   const [userEmail, setUserEmail] = useState("");
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -1777,12 +1806,14 @@ export default function Home() {
           ? `プロンプト生成完了！（${used}クレジット消費）内容を確認・編集して「画像生成」を押してください。`
           : "プロンプト生成完了！内容を確認・編集して「画像生成」を押してください。"
       );
+      // 解析結果は生成履歴にも保存されるので、履歴を最新にしておく。
+      void loadHistory();
     } catch (error) {
       setAnalyzeStatus(error instanceof Error ? error.message : "エラーが発生しました");
     } finally {
       setAnalyzeLoading(false);
     }
-  }, [analyzeFile, analyzeModelId, analyzeMode, getAuthToken, loadCredits]);
+  }, [analyzeFile, analyzeModelId, analyzeMode, getAuthToken, loadCredits, loadHistory]);
 
   const submitTextToImage = useCallback(async () => {
     const effectivePrompt = analyzePromptJa.trim() || analyzePrompt.trim();
@@ -3442,19 +3473,163 @@ export default function Home() {
                 </div>
               ) : null}
 
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                {HISTORY_MEDIA_FILTERS.map(f => {
+                  const active = historyMediaFilter === f.id;
+                  const count = f.id === "all" ? historyItems.length : historyItems.filter(item => historyItemKind(item) === f.id).length;
+                  return (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => setHistoryMediaFilter(f.id)}
+                      aria-pressed={active}
+                      style={{
+                        ...smallButtonStyle,
+                        padding: "5px 12px",
+                        borderRadius: 999,
+                        background: active ? "#4a3a28" : "rgba(155,140,90,0.08)",
+                        color: active ? "#f5f0e8" : "#5f5648",
+                        border: active ? "1px solid #4a3a28" : "1px solid rgba(155,140,90,0.5)",
+                      }}
+                    >
+                      {f.label}（{count}）
+                    </button>
+                  );
+                })}
+              </div>
+
               {historyLoading ? (
                 <div style={panelStyle}>
                   <div style={{ minHeight: 220, display: "flex", alignItems: "center", justifyContent: "center", color: "#5f5648", fontSize: 13 }}>
                     履歴を読み込み中...
                   </div>
                 </div>
+              ) : historyItems.length > 0 && historyMediaFilter !== "all" && !historyItems.some(item => historyItemKind(item) === historyMediaFilter) ? (
+                <div style={panelStyle}>
+                  <div style={{ minHeight: 160, display: "flex", alignItems: "center", justifyContent: "center", color: "#5f5648", fontSize: 13, textAlign: "center", padding: 20 }}>
+                    {historyMediaFilter === "analyze" ? "このページには AI解析 の履歴がありません。" : "このページには該当する履歴がありません。"}
+                  </div>
+                </div>
               ) : historyItems.length > 0 ? (
                 <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(190px, 1fr))", gap: 14 }}>
-                  {historyItems.map(item => {
+                  {historyItems.filter(item => historyMediaFilter === "all" || historyItemKind(item) === historyMediaFilter).map(item => {
                     const hasMedia = Boolean(item.generated_image_url);
                     const isVideo = item.media_type === "video" || isVideoHistoryUrl(item.generated_image_url);
                     const selected = selectedHistoryIds.includes(item.id);
                     const displayPrompt = extractDisplayPrompt(item.prompt);
+
+                    if (item.media_type === "analyze") {
+                      const ar = item.analyze_result ?? null;
+                      const isSpicy = ar?.mode === "spicy";
+                      const promptEn = ar?.prompt_en || displayPrompt;
+                      const promptJa = ar?.prompt_ja ?? "";
+                      const i2iEn = ar?.i2i_prompt_en ?? "";
+                      const i2iJa = ar?.i2i_prompt_ja ?? "";
+                      const hasI2i = Boolean(i2iEn.trim() || i2iJa.trim());
+                      const badgeBase: CSSProperties = { fontSize: 10, fontWeight: 600, padding: "2px 8px", borderRadius: 999, lineHeight: 1.6 };
+                      const miniBtn: CSSProperties = { ...smallButtonStyle, fontSize: 10, padding: "2px 8px" };
+                      const labelStyle: CSSProperties = { fontSize: 10, color: "#8a7e6a", fontWeight: 600 };
+                      const promptRows: Array<{ label: string; value: string }> = [
+                        { label: "通常プロンプト（英語）", value: promptEn },
+                        { label: "通常プロンプト（日本語）", value: promptJa },
+                      ];
+                      const i2iRows: Array<{ label: string; value: string }> = [
+                        { label: "i2i 向け（英語）", value: i2iEn },
+                        { label: "i2i 向け（日本語）", value: i2iJa },
+                      ];
+                      return (
+                        <div key={item.id} style={{ ...panelStyle, padding: 0, overflow: "hidden", borderColor: selected ? "#b84242" : "#a89e8e", position: "relative" }}>
+                          <label
+                            style={{
+                              position: "absolute", top: 8, left: 8, zIndex: 2, display: "inline-flex", alignItems: "center", gap: 6,
+                              padding: "6px 8px", borderRadius: 999, background: selected ? "rgba(184,66,66,0.92)" : "rgba(0,0,0,0.62)",
+                              color: "#fff", fontSize: 11, fontWeight: 500, cursor: "pointer", userSelect: "none",
+                            }}
+                          >
+                            <input type="checkbox" checked={selected} onChange={() => toggleHistorySelection(item.id)} style={{ width: 13, height: 13, accentColor: "#b84242" }} />
+                            選択
+                          </label>
+                          <div style={{ display: "block", aspectRatio: "3 / 4", background: "#111", overflow: "hidden" }}>
+                            {hasMedia ? (
+                              <a href={item.generated_image_url} target="_blank" rel="noreferrer" style={{ display: "block", width: "100%", height: "100%" }}>
+                                <img src={item.generated_image_url} alt="解析した画像" style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }} />
+                              </a>
+                            ) : (
+                              <div style={{ width: "100%", height: "100%", display: "flex", alignItems: "center", justifyContent: "center", color: "#aaa", fontSize: 12, padding: 16, textAlign: "center" }}>
+                                解析画像のサムネイルなし
+                              </div>
+                            )}
+                          </div>
+                          <div style={{ padding: 12 }}>
+                            <div style={{ fontSize: 11, color: "#6a6258", marginBottom: 6 }}>
+                              {new Date(item.created_at).toLocaleString("ja-JP", { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" })}
+                            </div>
+                            <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginBottom: 8 }}>
+                              <span style={{ ...badgeBase, background: "#3a4a6f", color: "#fff" }}>AI解析</span>
+                              <span style={{ ...badgeBase, background: isSpicy ? "#8a2d5a" : "#6f5310", color: "#fff" }}>{isSpicy ? "Spicy" : "通常"}</span>
+                              {ar?.model_label ? (
+                                <span style={{ ...badgeBase, background: "rgba(155,140,90,0.18)", color: "#4e4a43", border: "1px solid rgba(155,140,90,0.5)", overflowWrap: "anywhere" }}>{ar.model_label}</span>
+                              ) : null}
+                            </div>
+                            {promptRows.filter(row => row.value.trim()).map(row => (
+                              <div key={row.label} style={{ marginTop: 6 }}>
+                                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, marginBottom: 2 }}>
+                                  <span style={labelStyle}>{row.label}</span>
+                                  <CopyPromptButton text={row.value} style={miniBtn} />
+                                </div>
+                                <ExpandableHistoryPrompt text={row.value} />
+                              </div>
+                            ))}
+                            {!promptEn.trim() && !promptJa.trim() && <ExpandableHistoryPrompt text="" />}
+                            {hasI2i && (
+                              <div style={{ marginTop: 10, paddingTop: 8, borderTop: "1px dashed rgba(155,140,90,0.5)" }}>
+                                <div style={{ ...labelStyle, color: "#4a3a28", marginBottom: 2 }}>i2i 向けプロンプト（人物特徴除外）</div>
+                                {i2iRows.filter(row => row.value.trim()).map(row => (
+                                  <div key={row.label} style={{ marginTop: 6 }}>
+                                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap", marginBottom: 2 }}>
+                                      <span style={labelStyle}>{row.label}</span>
+                                      <div style={{ display: "flex", gap: 4 }}>
+                                        <CopyPromptButton text={row.value} style={miniBtn} />
+                                        <button
+                                          type="button"
+                                          onClick={() => sendI2iPromptToEdit(row.value)}
+                                          style={{ ...miniBtn, background: "#4a3a28", color: "#f5f0e8" }}
+                                        >
+                                          ✏ 画像編集へ送る
+                                        </button>
+                                      </div>
+                                    </div>
+                                    <ExpandableHistoryPrompt text={row.value} />
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, marginTop: 10 }}>
+                              <span style={{ fontSize: 11, color: "#6a6258" }}>{item.credits_used ?? 0} credit</span>
+                              {hasMedia && (
+                                <button
+                                  disabled={historyDownloadingId === item.id}
+                                  onClick={async () => {
+                                    if (historyDownloadingId) return;
+                                    setHistoryDownloadingId(item.id);
+                                    try {
+                                      await saveFileAs(item.generated_image_url, null, "analyze.jpg");
+                                    } catch {
+                                      // ignore user cancel
+                                    } finally {
+                                      setHistoryDownloadingId(null);
+                                    }
+                                  }}
+                                  style={smallButtonStyle}
+                                >
+                                  {historyDownloadingId === item.id ? "保存中..." : "保存"}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    }
 
                     return (
                     <div key={item.id} style={{ ...panelStyle, padding: 0, overflow: "hidden", borderColor: selected ? "#b84242" : "#a89e8e", position: "relative" }}>

@@ -12,6 +12,8 @@ import {
   type AnalyzeMode,
   type AnalyzeModelConfig,
 } from "@/lib/analyze-models";
+import { costColumnsFromSettings, insertGenerationHistory } from "@/lib/generation-history-insert";
+import { uploadBufferToStorage } from "@/lib/upload-to-storage";
 
 export const runtime = "nodejs";
 export const maxDuration = 120;
@@ -542,6 +544,70 @@ async function analyzeWithMoondream(file: File, falKey: string): Promise<Analyze
   return { prompt: extractText(outputs[0]), promptJa: extractText(outputs[1]), i2iPrompt: "", i2iPromptJa: "" };
 }
 
+
+/** 履歴用サムネイル（最大 640px・JPEG）。失敗したら null（履歴自体はサムネイル無しで保存する）。 */
+async function makeAnalyzeThumbnail(file: File): Promise<string | null> {
+  try {
+    const input = Buffer.from(await file.arrayBuffer());
+    const thumb = await sharp(input, { failOn: "none" })
+      .rotate()
+      .resize({ width: 640, height: 640, fit: "inside", withoutEnlargement: true })
+      .flatten({ background: "#ffffff" })
+      .jpeg({ quality: 80 })
+      .toBuffer();
+    return await uploadBufferToStorage(thumb, "image/jpeg", "image");
+  } catch (error) {
+    console.error("analyze-image thumbnail upload failed:", error instanceof Error ? error.message : error);
+    return null;
+  }
+}
+
+/** 解析結果を生成履歴（generation_history）に保存する。失敗しても解析結果の返却は妨げない。 */
+async function saveAnalyzeHistory(options: {
+  adminClient: ReturnType<typeof createAdminSupabaseClient>;
+  shopId: string;
+  file: File;
+  model: AnalyzeModelConfig;
+  mode: AnalyzeMode;
+  creditsUsed: number;
+  prompt: string;
+  promptJa: string;
+  i2iPrompt: string;
+  i2iPromptJa: string;
+}) {
+  try {
+    const thumbnailUrl = await makeAnalyzeThumbnail(options.file);
+    const settings: Record<string, unknown> = {
+      media_type: "analyze",
+      analyze_mode: options.mode,
+      model_id: options.model.id,
+      model_label: options.model.label,
+      provider: options.model.provider,
+      prompt_en: options.prompt,
+      prompt_ja: options.promptJa,
+      i2i_prompt_en: options.i2iPrompt,
+      i2i_prompt_ja: options.i2iPromptJa,
+    };
+    const { error } = await insertGenerationHistory(
+      options.adminClient,
+      {
+        shop_id: options.shopId,
+        avatar_id: null,
+        prompt: options.prompt || options.promptJa,
+        image_urls: thumbnailUrl ? [thumbnailUrl] : [],
+        settings,
+        credits_used: options.creditsUsed,
+      },
+      costColumnsFromSettings(settings)
+    );
+    if (error) {
+      console.error("analyze-image history insert failed:", error.message);
+    }
+  } catch (error) {
+    console.error("analyze-image history save failed:", error instanceof Error ? error.message : error);
+  }
+}
+
 export async function POST(req: NextRequest) {
   try {
     const user = await getUser(req);
@@ -634,6 +700,20 @@ export async function POST(req: NextRequest) {
         console.error("analyze-image credit update failed:", error.message);
       }
     }
+
+    // 解析結果を生成履歴に残す（サムネイルのアップロードや保存に失敗しても解析結果は返す）。
+    await saveAnalyzeHistory({
+      adminClient,
+      shopId: shop?.id ?? user.id,
+      file: imageFile,
+      model,
+      mode,
+      creditsUsed: creditsCost,
+      prompt,
+      promptJa,
+      i2iPrompt: (result.i2iPrompt ?? "").trim(),
+      i2iPromptJa: (result.i2iPromptJa ?? "").trim(),
+    });
 
     return NextResponse.json({
       prompt,
