@@ -405,6 +405,13 @@ export default function Home() {
   const [faceswapResolution, setFaceswapResolution] = useState<EditResolution>("1k");
   // 顔ハメの追加プロンプト（任意）。空欄なら標準の頭部合成のみ。
   const [faceswapCustomPrompt, setFaceswapCustomPrompt] = useState("");
+  // 顔ハメの出力枚数（1〜4）。2 枚以上のときの結果は faceswapResults に入れ、グリッドで表示する（1 枚のときは従来の faceswapResult 表示）
+  const [faceswapOutputCount, setFaceswapOutputCount] = useState<1 | 2 | 3 | 4>(1);
+  const [faceswapResults, setFaceswapResults] = useState<string[]>([]);
+  const [faceswapLightbox, setFaceswapLightbox] = useState<string | null>(null);
+  const [faceswapSavingAll, setFaceswapSavingAll] = useState(false);
+  // 「全て保存」で共有シートをタップ直後に開けるよう、結果画像を先に File として取得しておく
+  const faceswapResultFilesRef = useRef<Map<string, File>>(new Map());
   // analyze
   const [analyzeFile, setAnalyzeFile] = useState<File | null>(null);
   const [analyzeSrc, setAnalyzeSrc] = useState<string | null>(null);
@@ -1563,12 +1570,12 @@ export default function Home() {
         } else if (target === "faceswap-face") {
           setFaceFile(files[0]);
           setFaceSrc(URL.createObjectURL(files[0]));
-          setFaceswapResult(null);
+          setFaceswapResult(null); setFaceswapResults([]); setFaceswapLightbox(null);
           setFaceswapStatus(label + "を顔画像に設定しました。");
         } else if (target === "faceswap-body") {
           setTargetFile(files[0]);
           setTargetSrc(URL.createObjectURL(files[0]));
-          setFaceswapResult(null);
+          setFaceswapResult(null); setFaceswapResults([]); setFaceswapLightbox(null);
           setFaceswapStatus(label + "を体画像に設定しました。");
         } else if (target === "video-ref") {
           const maxExtra = MAX_REF_IMAGES - 1;
@@ -1708,7 +1715,8 @@ export default function Home() {
   const recoverFaceswap = useCallback(async (
     error: unknown,
     watch: { startedAt: number; knownIds: Set<string> | null },
-    historyPrompt: string
+    historyPrompt: string,
+    expectedCount: number
   ) => {
     if (!isNetworkError(error)) return false;
     setFaceswapStatus(RECOVERY_CHECKING_MESSAGE);
@@ -1718,23 +1726,37 @@ export default function Home() {
       knownIds: watch.knownIds,
       mediaType: "image",
       promptEquals: historyPrompt,
-      expectedCount: 1,
+      expectedCount,
       timeoutMs: 5 * 60 * 1000,
     });
     if (!found[0]) return false;
-    setFaceswapResult(found[0].generated_image_url);
-    setFaceswapStatus("通信が途切れましたが、生成結果を履歴から取得しました。");
+    const urls = found.map(item => item.generated_image_url);
+    if (urls.length > 1) {
+      setFaceswapResult(null);
+      setFaceswapResults(urls);
+    } else {
+      setFaceswapResult(urls[0]);
+      setFaceswapResults([]);
+    }
+    setFaceswapStatus(
+      urls.length < expectedCount
+        ? "通信が途切れましたが、生成結果 " + urls.length + "枚を履歴から取得しました（残りは履歴タブで確認してね）。"
+        : "通信が途切れましたが、生成結果を履歴から取得しました。"
+    );
     void loadHistory();
     void loadCredits();
-    scrollIntoViewById("faceswap-result-anchor");
+    if (urls.length === 1) scrollIntoViewById("faceswap-result-anchor");
     return true;
   }, [getAuthToken, loadCredits, loadHistory]);
 
   const runHeadSwapComposite = useCallback(async () => {
     if (!faceFile || !targetFile) return;
     setFaceswapLoading(true);
-    setFaceswapStatus((FACESWAP_MODELS.find(m => m.id === faceswapAiModel)?.label ?? "AI") + " で頭部を合成中...");
-    setFaceswapResult(null);
+    const faceswapModelLabel = FACESWAP_MODELS.find(m => m.id === faceswapAiModel)?.label ?? "AI";
+    setFaceswapStatus(faceswapOutputCount > 1
+      ? faceswapModelLabel + " で" + faceswapOutputCount + "枚を同時に合成中..."
+      : faceswapModelLabel + " で頭部を合成中...");
+    setFaceswapResult(null); setFaceswapResults([]); setFaceswapLightbox(null);
     const headSwapPrompt = buildHeadSwapPrompt(faceswapCustomPrompt);
     const watch = await beginHistoryWatch();
     try {
@@ -1746,31 +1768,45 @@ export default function Home() {
       formData.append("resolution", faceswapAiModel === "venice_qwen_edit" ? "1k" : faceswapResolution);
       formData.append("provider", faceswapAiModel);
       formData.append("mode", "headswap");
+      if (faceswapOutputCount > 1) formData.append("output_count", String(faceswapOutputCount));
       const headers: Record<string, string> = {};
       if (token) headers["Authorization"] = `Bearer ${token}`;
       const res = await fetch("/api/edit", { method: "POST", headers, body: formData });
       const data = await parseJsonResponse(res);
       if (!res.ok || data.error) throw new Error(data.error ?? "頭部合成に失敗しました");
-      setFaceswapResult(data.url);
-      setFaceswapStatus("完成！");
+      const urls: string[] = Array.isArray(data.urls) && data.urls.length > 0 ? data.urls : [data.url];
+      if (urls.length > 1) {
+        setFaceswapResult(null);
+        setFaceswapResults(urls);
+      } else {
+        setFaceswapResult(urls[0]);
+        setFaceswapResults([]);
+      }
+      const failedCount = Number(data.failed ?? 0);
+      if (failedCount > 0) {
+        const reason = typeof data.failedMessage === "string" && data.failedMessage ? "（理由: " + data.failedMessage.slice(0, 120) + "）" : "";
+        setFaceswapStatus(faceswapOutputCount + "枚中" + urls.length + "枚生成できました（成功した" + urls.length + "枚分のみクレジット消費）。" + reason);
+      } else {
+        setFaceswapStatus("完成！");
+      }
       if (data.credits != null) setCredits(data.credits);
       void loadHistory();
     } catch (error) {
-      const recovered = await recoverFaceswap(error, watch, "画像編集: " + headSwapPrompt);
+      const recovered = await recoverFaceswap(error, watch, "画像編集: " + headSwapPrompt, faceswapOutputCount);
       if (!recovered) {
         setFaceswapStatus(isNetworkError(error) ? RECOVERY_MISSING_MESSAGE : error instanceof Error ? error.message : "エラーが発生しました");
       }
     } finally {
       setFaceswapLoading(false);
     }
-  }, [beginHistoryWatch, faceFile, targetFile, faceswapAiModel, faceswapResolution, faceswapCustomPrompt, getAuthToken, loadHistory, recoverFaceswap]);
+  }, [beginHistoryWatch, faceFile, targetFile, faceswapAiModel, faceswapResolution, faceswapCustomPrompt, faceswapOutputCount, getAuthToken, loadHistory, recoverFaceswap]);
 
   const resetFaceswap = useCallback(() => {
     setFaceFile(null);
     setFaceSrc(null);
     setTargetFile(null);
     setTargetSrc(null);
-    setFaceswapResult(null);
+    setFaceswapResult(null); setFaceswapResults([]); setFaceswapLightbox(null);
     setFaceswapStatus("");
   }, []);
 
@@ -1973,6 +2009,75 @@ export default function Home() {
       setEditSavingAll(false);
     }
   }, [editResults, editSavingAll]);
+
+  // 顔ハメの複数枚の結果を先に File として取得しておく（共有シートはタップ直後でないと開けないため）
+  useEffect(() => {
+    if (faceswapResults.length < 2) return;
+    let cancelled = false;
+    const cache = faceswapResultFilesRef.current;
+    faceswapResults.forEach((url, index) => {
+      if (cache.has(url)) return;
+      const stamp = localFileStamp();
+      void fetchImageAsFile(url, "lumiveil-faceswap-" + stamp + "-" + (index + 1) + ".jpg")
+        .then(file => { if (!cancelled) cache.set(url, file); })
+        .catch(() => { /* 保存時に再取得する */ });
+    });
+    return () => { cancelled = true; };
+  }, [faceswapResults]);
+
+  // 顔ハメの複数枚の結果が出たら、スマホでも結果が見える位置までスクロールする
+  useEffect(() => {
+    if (faceswapResults.length < 2) return;
+    const frame = requestAnimationFrame(() => {
+      document.getElementById("faceswap-results-anchor")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [faceswapResults]);
+
+  useEffect(() => {
+    if (!faceswapLightbox) return;
+    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") setFaceswapLightbox(null); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [faceswapLightbox]);
+
+  const saveAllFaceswapResults = useCallback(async () => {
+    if (faceswapResults.length === 0 || faceswapSavingAll) return;
+    setFaceswapSavingAll(true);
+    try {
+      const stamp = localFileStamp();
+      const files: File[] = [];
+      for (let i = 0; i < faceswapResults.length; i++) {
+        const url = faceswapResults[i];
+        const cached = faceswapResultFilesRef.current.get(url);
+        files.push(cached ?? await fetchImageAsFile(url, "lumiveil-faceswap-" + stamp + "-" + (i + 1) + ".jpg"));
+      }
+      const result = await saveFilesAll(files);
+      if (result === "shared") setFaceswapStatus("共有シートから「" + files.length + "枚の画像を保存」を選ぶと、写真にまとめて保存できます。");
+      else if (result === "folder") setFaceswapStatus(files.length + "枚を選んだフォルダに保存しました。");
+      else if (result === "downloaded") setFaceswapStatus(files.length + "枚のダウンロードを開始しました。");
+    } catch (error) {
+      setFaceswapStatus(error instanceof Error ? "保存に失敗しました: " + error.message : "保存に失敗しました");
+    } finally {
+      setFaceswapSavingAll(false);
+    }
+  }, [faceswapResults, faceswapSavingAll]);
+
+  // 顔ハメの結果画像をキャスト登録タブへ送る（1 枚表示・複数枚表示のどちらからも使う）
+  const sendFaceswapResultToAvatar = useCallback(async (url: string) => {
+    if (toAvatarLoading) return;
+    setToAvatarLoading(true);
+    try {
+      const filename = url.split("/").pop() ?? "faceswap.jpg";
+      const file = await imageUrlToFile(url, filename);
+      setAvatarFiles([file]);
+      setAvatarPreviews([URL.createObjectURL(file)]);
+      setAvatarName("");
+      setTab("avatar");
+    } catch { /* ignore */ } finally {
+      setToAvatarLoading(false);
+    }
+  }, [toAvatarLoading]);
 
   const submitVideo = useCallback(async () => {
     if (!videoFile) return;
@@ -2480,6 +2585,9 @@ export default function Home() {
   const videoStartFrame = videoModel === "siray_wan30" && videoImageMode === "start";
 
   // スマホ用：画面下に固定する実行ボタン（既存ボタンと同じ処理・同じ条件）
+  // 顔ハメの 1 枚あたりのクレジット（体画像 + 顔画像の 2 枚入力。Venice は解像度指定なし）
+  const faceswapUnitCredits = faceswapModelCredits(faceswapAiModel, faceswapAiModel === "venice_qwen_edit" ? "1k" : faceswapResolution, 2);
+
   const mobileCta: { label: string; credits: number | null; disabled: boolean; onClick: () => void } | null = (() => {
     switch (tab) {
       case "edit":
@@ -2498,8 +2606,8 @@ export default function Home() {
         };
       case "faceswap":
         return {
-          label: faceswapLoading ? "処理中..." : "頭部を合成する",
-          credits: faceswapModelCredits(faceswapAiModel, faceswapAiModel === "venice_qwen_edit" ? "1k" : faceswapResolution, 2),
+          label: faceswapLoading ? "処理中..." : faceswapOutputCount > 1 ? "頭部を合成する（" + faceswapOutputCount + "枚）" : "頭部を合成する",
+          credits: faceswapUnitCredits * faceswapOutputCount,
           disabled: !faceFile || !targetFile || faceswapLoading,
           onClick: () => void runHeadSwapComposite(),
         };
@@ -5041,7 +5149,7 @@ export default function Home() {
               {/* 左カラム：画像アップロード */}
               <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
                 {/* 顔画像 */}
-                <DropZone onFile={file => { setFaceFile(file); setFaceSrc(URL.createObjectURL(file)); setFaceswapResult(null); setFaceswapStatus(""); }} style={panelStyle}>
+                <DropZone onFile={file => { setFaceFile(file); setFaceSrc(URL.createObjectURL(file)); setFaceswapResult(null); setFaceswapResults([]); setFaceswapLightbox(null); setFaceswapStatus(""); }} style={panelStyle}>
                   <div style={sectionLabelStyle}>顔画像（元の顔）</div>
                   <button type="button" disabled={faceswapLoading} style={{ ...uploadButtonStyle, fontFamily: "inherit" }} onClick={() => setCastPicker({ target: "faceswap-face", castId: null })}>
                     顔画像を選択する（端末 / 登録キャスト）
@@ -5056,7 +5164,7 @@ export default function Home() {
                       if (!file) return;
                       setFaceFile(file);
                       setFaceSrc(URL.createObjectURL(file));
-                      setFaceswapResult(null);
+                      setFaceswapResult(null); setFaceswapResults([]); setFaceswapLightbox(null);
                       setFaceswapStatus("");
                       e.target.value = "";
                     }}
@@ -5069,7 +5177,7 @@ export default function Home() {
                 </DropZone>
 
                 {/* 体画像 */}
-                <DropZone onFile={file => { setTargetFile(file); setTargetSrc(URL.createObjectURL(file)); setFaceswapResult(null); setFaceswapStatus(""); }} style={panelStyle}>
+                <DropZone onFile={file => { setTargetFile(file); setTargetSrc(URL.createObjectURL(file)); setFaceswapResult(null); setFaceswapResults([]); setFaceswapLightbox(null); setFaceswapStatus(""); }} style={panelStyle}>
                   <div style={sectionLabelStyle}>体画像（合成先）</div>
                   <button type="button" disabled={faceswapLoading} style={{ ...uploadButtonStyle, fontFamily: "inherit" }} onClick={() => setCastPicker({ target: "faceswap-body", castId: null })}>
                     体画像を選択する（端末 / 登録キャスト）
@@ -5084,7 +5192,7 @@ export default function Home() {
                       if (!file) return;
                       setTargetFile(file);
                       setTargetSrc(URL.createObjectURL(file));
-                      setFaceswapResult(null);
+                      setFaceswapResult(null); setFaceswapResults([]); setFaceswapLightbox(null);
                       setFaceswapStatus("");
                       e.target.value = "";
                     }}
@@ -5115,20 +5223,7 @@ export default function Home() {
                       </button>
                       <button
                         disabled={toAvatarLoading}
-                        onClick={async () => {
-                          if (toAvatarLoading) return;
-                          setToAvatarLoading(true);
-                          try {
-                            const filename = faceswapResult.split("/").pop() ?? "faceswap.jpg";
-                            const file = await imageUrlToFile(faceswapResult, filename);
-                            setAvatarFiles([file]);
-                            setAvatarPreviews([URL.createObjectURL(file)]);
-                            setAvatarName("");
-                            setTab("avatar");
-                          } catch { /* ignore */ } finally {
-                            setToAvatarLoading(false);
-                          }
-                        }}
+                        onClick={() => void sendFaceswapResultToAvatar(faceswapResult)}
                         style={{ ...actionButtonStyle, flex: 1, background: toAvatarLoading ? "#555" : "#283a30", color: "#f5f0e8", cursor: toAvatarLoading ? "not-allowed" : "pointer" }}
                       >
                         {toAvatarLoading ? "読み込み中..." : "👤 キャスト登録"}
@@ -5146,6 +5241,95 @@ export default function Home() {
                     </button>
                   </div>
                 )}
+
+                {faceswapResults.length > 1 && (
+                  <div id="faceswap-results-anchor" style={{ ...panelStyle, scrollMarginTop: 64 }}>
+                    <div style={{ ...sectionLabelStyle, marginBottom: 10 }}>合成結果（{faceswapResults.length}枚）</div>
+                    <div className="edit-result-grid" style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 10 }}>
+                      {faceswapResults.map((url, index) => (
+                        <div key={url + "-" + index} style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0 }}>
+                          <button
+                            type="button"
+                            onClick={() => setFaceswapLightbox(url)}
+                            aria-label={(index + 1) + "枚目を大きく表示"}
+                            style={{ padding: 0, border: "1px solid rgba(255,255,255,0.08)", borderRadius: 10, overflow: "hidden", background: "#000", cursor: "zoom-in", display: "block", width: "100%" }}
+                          >
+                            <img src={url} alt={"合成結果 " + (index + 1)} style={{ width: "100%", maxHeight: 320, objectFit: "contain", display: "block" }} />
+                          </button>
+                          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                            <button
+                              onClick={() => void saveFileAs(url, undefined, "faceswap-" + (index + 1) + ".jpg")}
+                              style={{ ...actionButtonStyle, minWidth: 0 }}
+                            >
+                              ダウンロード
+                            </button>
+                            <button
+                              disabled={toAvatarLoading}
+                              onClick={() => void sendFaceswapResultToAvatar(url)}
+                              style={{ ...actionButtonStyle, flex: 1, minWidth: 0, background: toAvatarLoading ? "#555" : "#283a30", color: "#f5f0e8", cursor: toAvatarLoading ? "not-allowed" : "pointer" }}
+                            >
+                              {toAvatarLoading ? "読み込み中..." : "👤 キャスト登録"}
+                            </button>
+                            <button
+                              onClick={() => { handleVideoUpload(targetFile!); setTab("video"); }}
+                              disabled={!targetFile}
+                              style={{ ...smallButtonStyle, flex: 1, minWidth: 0, background: "#3a3028", color: "#f5f0e8" }}
+                            >
+                              ▶ 動画生成
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                    <div style={{ display: "flex", gap: 10, marginTop: 12, flexWrap: "wrap" }}>
+                      <button
+                        onClick={() => void saveAllFaceswapResults()}
+                        disabled={faceswapSavingAll}
+                        style={{ ...actionButtonStyle, flex: 2, minWidth: 140, opacity: faceswapSavingAll ? 0.6 : 1, cursor: faceswapSavingAll ? "wait" : "pointer" }}
+                      >
+                        {faceswapSavingAll ? "保存の準備中..." : "全て保存（" + faceswapResults.length + "枚）"}
+                      </button>
+                      <button onClick={() => { setFaceswapResults([]); setFaceswapLightbox(null); }} style={{ ...smallButtonStyle, flex: 1, minWidth: 100 }}>
+                        結果をクリア
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {faceswapLightbox ? (
+                  <div
+                    role="dialog"
+                    aria-modal="true"
+                    aria-label="合成結果の画像"
+                    onClick={() => setFaceswapLightbox(null)}
+                    style={{ position: "fixed", inset: 0, zIndex: 200, background: "rgba(0,0,0,0.88)", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 12, padding: "16px 12px calc(16px + env(safe-area-inset-bottom))" }}
+                  >
+                    <img
+                      src={faceswapLightbox}
+                      alt="合成結果（拡大）"
+                      onClick={event => event.stopPropagation()}
+                      style={{ maxWidth: "100%", maxHeight: "calc(100dvh - 130px)", objectFit: "contain", borderRadius: 8 }}
+                    />
+                    <div onClick={event => event.stopPropagation()} style={{ display: "flex", gap: 8, width: "100%", maxWidth: 460, flexWrap: "wrap" }}>
+                      <button onClick={() => void saveFileAs(faceswapLightbox, undefined, "faceswap.jpg")} style={{ ...actionButtonStyle, minWidth: 0 }}>ダウンロード</button>
+                      <button
+                        disabled={toAvatarLoading}
+                        onClick={() => { const target = faceswapLightbox; setFaceswapLightbox(null); void sendFaceswapResultToAvatar(target); }}
+                        style={{ ...actionButtonStyle, flex: 1, minWidth: 0, background: toAvatarLoading ? "#555" : "#283a30", color: "#f5f0e8" }}
+                      >
+                        {toAvatarLoading ? "読み込み中..." : "👤 キャスト登録"}
+                      </button>
+                      <button
+                        onClick={() => { setFaceswapLightbox(null); handleVideoUpload(targetFile!); setTab("video"); }}
+                        disabled={!targetFile}
+                        style={{ ...smallButtonStyle, flex: 1, minWidth: 0, background: "#3a3028", color: "#f5f0e8" }}
+                      >
+                        ▶ 動画生成
+                      </button>
+                      <button onClick={() => setFaceswapLightbox(null)} style={{ ...smallButtonStyle, flex: 1, minWidth: 0 }}>閉じる</button>
+                    </div>
+                  </div>
+                ) : null}
               </div>
 
               {/* 右カラム：設定 */}
@@ -5241,8 +5425,32 @@ export default function Home() {
                     </div>
                   </div>
 
+                  <div style={{ marginTop: 14 }}>
+                    <div id="faceswap-output-count-label" style={{ ...sectionLabelStyle, marginBottom: 8 }}>出力枚数</div>
+                    <div role="group" aria-labelledby="faceswap-output-count-label" style={buttonRowStyle}>
+                      {([1, 2, 3, 4] as const).map(count => (
+                        <button
+                          key={count}
+                          onClick={() => setFaceswapOutputCount(count)}
+                          disabled={faceswapLoading}
+                          aria-pressed={faceswapOutputCount === count}
+                          style={{ ...choiceButtonStyle(faceswapOutputCount === count), minWidth: 56 }}
+                        >
+                          {count}枚
+                        </button>
+                      ))}
+                    </div>
+                    <div style={{ marginTop: 8, fontSize: 11, color: "#6a6258" }}>
+                      {faceswapOutputCount > 1
+                        ? faceswapOutputCount + "枚を同時に生成します。料金は成功した枚数ぶんだけかかります（失敗した分は消費されません）。"
+                        : "1回で最大4枚まで同時に生成できます。"}
+                    </div>
+                  </div>
+
                   <div style={{ marginTop: 12, fontSize: 11, color: "#6a6258", lineHeight: 1.7 }}>
-                    料金目安: {faceswapModelCredits(faceswapAiModel, faceswapAiModel === "venice_qwen_edit" ? "1k" : faceswapResolution, 2)}クレジット（失敗した場合は消費されません）
+                    料金目安: {faceswapOutputCount > 1
+                      ? "1枚あたり " + faceswapUnitCredits + "クレジット × " + faceswapOutputCount + "枚 = " + faceswapUnitCredits * faceswapOutputCount + "クレジット（成功した枚数分のみ消費）"
+                      : faceswapUnitCredits + "クレジット（失敗した場合は消費されません）"}
                   </div>
 
                   <button
@@ -5256,7 +5464,9 @@ export default function Home() {
                       cursor: !faceFile || !targetFile || faceswapLoading ? "not-allowed" : "pointer",
                     }}
                   >
-                    {faceswapLoading ? "処理中..." : "頭部を合成する"}
+                    {faceswapLoading ? "処理中..." : faceswapOutputCount > 1
+                      ? "頭部を合成する（" + faceswapOutputCount + "枚・" + faceswapUnitCredits * faceswapOutputCount + "クレジット）"
+                      : "頭部を合成する"}
                   </button>
                   <div style={{ marginTop: 6, fontSize: 11, color: "#6a6258" }}>
                     体画像の体・ポーズ・服装・背景はそのままに、首から上（顔・髪型・髪色）を顔画像の頭部に置き換えて自然に合成します
