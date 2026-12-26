@@ -23,6 +23,7 @@ import {
   DEFAULT_ANALYZE_MODEL_ID,
   SPICY_DEFAULT_ANALYZE_MODEL_ID,
   analyzeCreditsLabel,
+  analyzeProviderLabel,
   getAnalyzeModel,
   isAnalyzeModelAvailable,
   type AnalyzeMode,
@@ -3040,19 +3041,19 @@ export default function Home() {
                       const available = isAnalyzeModelAvailable(model, analyzeMode);
                       return (
                         <option key={model.id} value={model.id} disabled={!available}>
-                          {model.label}・{analyzeCreditsLabel(model.credits)}{!available ? "（Spicy解析は Siray モデル専用）" : ""}
+                          {model.label}・{analyzeCreditsLabel(model.credits)}{!available ? "（Spicy解析は Siray / Venice モデル専用）" : ""}
                         </option>
                       );
                     })}
                   </select>
                   <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 6, fontSize: 11, color: "#5a5248" }}>
                     <span style={{ padding: "2px 8px", borderRadius: 999, background: "rgba(0,0,0,0.08)" }}>
-                      {getAnalyzeModel(analyzeModelId)?.provider === "siray" ? "Siray" : "fal"}
+                      {analyzeProviderLabel(getAnalyzeModel(analyzeModelId)?.provider)}
                     </span>
                     <span style={{ padding: "2px 8px", borderRadius: 999, background: "rgba(201,168,76,0.25)" }}>
                       消費: {analyzeCreditsLabel(getAnalyzeModel(analyzeModelId)?.credits ?? 0)}
                     </span>
-                    {analyzeMode === "spicy" && <span style={{ alignSelf: "center" }}>Spicy解析は Siray モデル専用</span>}
+                    {analyzeMode === "spicy" && <span style={{ alignSelf: "center" }}>Spicy解析は Siray / Venice モデル専用</span>}
                   </div>
                 </div>
                 <button

@@ -1,7 +1,7 @@
 // 画像解析（AI変換タブ）で選べるモデルと解析モードの定義。
 // フロントエンド（app/page.tsx）とバックエンド（app/api/analyze-image/route.ts）で共有する唯一の定義元。
 
-export type AnalyzeProvider = "fal" | "siray";
+export type AnalyzeProvider = "fal" | "siray" | "venice";
 export type AnalyzeMode = "normal" | "spicy";
 
 export type AnalyzeModelConfig = {
@@ -60,6 +60,33 @@ export const ANALYZE_MODELS: readonly AnalyzeModelConfig[] = [
     credits: 2,
     supportsSpicy: true,
   },
+  {
+    id: "venice-deepseek-v4.1-flash-uncensored",
+    label: "DeepSeek V4.1 Flash Uncensored（無検閲・おすすめ）",
+    note: "Venice・無検閲",
+    provider: "venice",
+    modelId: "deepseek-v4-1-flash-uncensored",
+    credits: 1,
+    supportsSpicy: true,
+  },
+  {
+    id: "venice-qwen-3.8-27b",
+    label: "Qwen 3.8 27B Uncensored（無検閲・高精細）",
+    note: "Venice・無検閲",
+    provider: "venice",
+    modelId: "qwen-3-8-27b",
+    credits: 1,
+    supportsSpicy: true,
+  },
+  {
+    id: "venice-uncensored-1.2",
+    label: "Venice Uncensored 1.2（公式無検閲）",
+    note: "Venice・無検閲",
+    provider: "venice",
+    modelId: "venice-uncensored-1-2",
+    credits: 1,
+    supportsSpicy: true,
+  },
 ] as const;
 
 export const DEFAULT_ANALYZE_MODEL_ID = "moondream";
@@ -81,10 +108,16 @@ export function parseAnalyzeMode(raw: unknown): AnalyzeMode | null {
   return null;
 }
 
-/** そのモードでモデルを使えるか。Spicy 解析は Siray モデル専用。 */
+/** そのモードでモデルを使えるか。Spicy 解析は Siray / Venice モデル専用（fal の Moondream は不可）。 */
 export function isAnalyzeModelAvailable(model: AnalyzeModelConfig, mode: AnalyzeMode): boolean {
-  if (mode === "spicy") return model.provider === "siray" && model.supportsSpicy;
+  if (mode === "spicy") return (model.provider === "siray" || model.provider === "venice") && model.supportsSpicy;
   return true;
+}
+
+export function analyzeProviderLabel(provider: AnalyzeProvider | undefined): string {
+  if (provider === "siray") return "Siray";
+  if (provider === "venice") return "Venice";
+  return "fal";
 }
 
 export function analyzeCreditsLabel(credits: number): string {
