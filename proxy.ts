@@ -15,8 +15,8 @@ export async function proxy(request: NextRequest) {
     return NextResponse.next()
   }
 
-  // /login, /admin-login はそのまま通す（/admin チェックより先に評価）
-  if (pathname.startsWith('/login') || pathname.startsWith('/admin-login')) {
+  // /login, /signup, /admin-login はそのまま通す（/admin チェックより先に評価）
+  if (pathname.startsWith('/login') || pathname.startsWith('/signup') || pathname.startsWith('/admin-login')) {
     return NextResponse.next();
   }
 
