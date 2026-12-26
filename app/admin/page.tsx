@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { formatUsd } from "@/lib/generation-cost";
+import { AdminR2UsageAlert, useAdminR2Usage } from "@/components/AdminR2Usage";
 
 type AdminHistoryItem = {
   id: string;
@@ -37,6 +38,7 @@ export default function AdminPage() {
   const [loading, setLoading] = useState(true);
   const [status, setStatus] = useState("");
   const [selectedShopId, setSelectedShopId] = useState<string | null>(null);
+  const r2Usage = useAdminR2Usage();
 
   const loadHistory = useCallback(async () => {
     setLoading(true);
@@ -144,6 +146,8 @@ export default function AdminPage() {
             </button>
           </div>
         </header>
+
+        <AdminR2UsageAlert state={r2Usage} />
 
         {shopIds.length > 0 && (
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
