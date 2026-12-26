@@ -16,7 +16,7 @@ import {
 } from "@/lib/favorites";
 import VideoPresetPanel from "@/components/VideoPresetPanel";
 import FavoritesBackupButtons from "@/components/FavoritesBackupButtons";
-import { creditsForGeneration, editTabCredits, faceswapCredits, textToImageCredits, videoTabCredits } from "@/lib/pricing";
+import { creditsForGeneration, editTabCredits, faceswapModelCredits, textToImageCredits, videoTabCredits, type FaceswapModel } from "@/lib/pricing";
 import {
   ANALYZE_MODELS,
   ANALYZE_MODES,
@@ -73,6 +73,14 @@ const HEAD_SWAP_PROMPT =
   "Composite these two photos into a single photorealistic image. Keep the body, pose, clothing, and background from the FIRST image exactly as they are. Replace everything from the neck up — head, hairstyle, hair color, and facial features — with the head from the SECOND image. Match the skin tone, lighting direction, color grading, and camera angle so the new head attaches naturally and seamlessly to the first image's neck and body. Do not change the body, clothing, pose, or background from the first image, and do not include anything from the second image other than the head and hairstyle.";
 
 type EditResolution = "1k" | "2k";
+// 顔ハメタブのモデル（fal のモデルは使わない。すべて Siray / Venice）
+const FACESWAP_MODELS: { id: FaceswapModel; label: string; desc: string }[] = [
+  { id: "seedream55", label: "Seedream 5.5 Spicy", desc: "おすすめ・顔の維持と肌や照明の馴染みが自然（Siray）", },
+  { id: "qwen3_spicy", label: "Qwen Image 3 Edit Spicy", desc: "輪郭や細かい表情を崩さず馴染ませるのが得意（Siray）", },
+  { id: "qwen3_pro_spicy", label: "Qwen Image 3 Pro Edit Spicy", desc: "精細さ重視の上位モデル（Siray）", },
+  { id: "venice_qwen_edit", label: "Venice Qwen Edit 無検閲", desc: "完全無検閲。他のモデルで弾かれる画像の逃げ道（Venice）", },
+  { id: "grok", label: "Grok Imagine 2.0", desc: "Siray 経由の Grok Imagine 2.0", },
+];
 type EditModel = "grok" | "lumiveil_v1.0" | "qwen" | "seedream55" | "seedream" | "flux";
 type RegisteredAvatar = {
   id: string;
@@ -382,7 +390,9 @@ export default function Home() {
   const [faceswapLoading, setFaceswapLoading] = useState(false);
   const [faceswapResult, setFaceswapResult] = useState<string | null>(null);
   const [faceswapStatus, setFaceswapStatus] = useState("");
-  const [faceswapAiModel, setFaceswapAiModel] = useState<"grok" | "qwen" | "seedream" | "flux">("grok");
+  const [faceswapAiModel, setFaceswapAiModel] = useState<FaceswapModel>("seedream55");
+  // 顔ハメの出力解像度（Seedream 5.5 Spicy / Qwen Image 3 系 / Grok で選択可。Venice は解像度指定なし）
+  const [faceswapResolution, setFaceswapResolution] = useState<EditResolution>("1k");
   // analyze
   const [analyzeFile, setAnalyzeFile] = useState<File | null>(null);
   const [analyzeSrc, setAnalyzeSrc] = useState<string | null>(null);
@@ -1695,41 +1705,10 @@ export default function Home() {
     return true;
   }, [getAuthToken, loadCredits, loadHistory]);
 
-  const submitFaceswap = useCallback(async () => {
-    if (!faceFile || !targetFile) return;
-    setFaceswapLoading(true);
-    setFaceswapStatus("画像をアップロード中...");
-    setFaceswapResult(null);
-    const watch = await beginHistoryWatch();
-    try {
-      const token = await getAuthToken();
-      const formData = new FormData();
-      formData.append("face_file", faceFile);
-      formData.append("target_file", targetFile);
-      const headers: Record<string, string> = {};
-      if (token) headers["Authorization"] = `Bearer ${token}`;
-      setFaceswapStatus("顔ハメ処理中...");
-      const res = await fetch("/api/faceswap", { method: "POST", headers, body: formData });
-      const data = await parseJsonResponse(res);
-      if (!res.ok || data.error) throw new Error(data.error ?? "顔ハメに失敗しました");
-      setFaceswapResult(data.url);
-      setFaceswapStatus("完成！");
-      if (data.credits != null) setCredits(data.credits);
-      void loadHistory();
-    } catch (error) {
-      const recovered = await recoverFaceswap(error, watch, "顔ハメ編集");
-      if (!recovered) {
-        setFaceswapStatus(isNetworkError(error) ? RECOVERY_MISSING_MESSAGE : error instanceof Error ? error.message : "エラーが発生しました");
-      }
-    } finally {
-      setFaceswapLoading(false);
-    }
-  }, [beginHistoryWatch, faceFile, targetFile, getAuthToken, loadHistory, recoverFaceswap]);
-
   const runHeadSwapComposite = useCallback(async () => {
     if (!faceFile || !targetFile) return;
     setFaceswapLoading(true);
-    setFaceswapStatus(faceswapAiModel === "flux" ? "FLUX.1 Kontext で頭部を合成中..." : "頭部を合成中...");
+    setFaceswapStatus((FACESWAP_MODELS.find(m => m.id === faceswapAiModel)?.label ?? "AI") + " で頭部を合成中...");
     setFaceswapResult(null);
     const watch = await beginHistoryWatch();
     try {
@@ -1738,8 +1717,8 @@ export default function Home() {
       formData.append("file", targetFile);
       formData.append("file2", faceFile);
       formData.append("prompt", HEAD_SWAP_PROMPT);
-      formData.append("resolution", "1k");
-      if (faceswapAiModel !== "grok") formData.append("provider", faceswapAiModel);
+      formData.append("resolution", faceswapAiModel === "venice_qwen_edit" ? "1k" : faceswapResolution);
+      formData.append("provider", faceswapAiModel);
       formData.append("mode", "headswap");
       const headers: Record<string, string> = {};
       if (token) headers["Authorization"] = `Bearer ${token}`;
@@ -1758,7 +1737,7 @@ export default function Home() {
     } finally {
       setFaceswapLoading(false);
     }
-  }, [beginHistoryWatch, faceFile, targetFile, faceswapAiModel, getAuthToken, loadHistory, recoverFaceswap]);
+  }, [beginHistoryWatch, faceFile, targetFile, faceswapAiModel, faceswapResolution, getAuthToken, loadHistory, recoverFaceswap]);
 
   const resetFaceswap = useCallback(() => {
     setFaceFile(null);
@@ -2493,10 +2472,10 @@ export default function Home() {
         };
       case "faceswap":
         return {
-          label: faceswapLoading ? "処理中..." : "顔ハメする",
-          credits: faceswapCredits(),
+          label: faceswapLoading ? "処理中..." : "頭部を合成する",
+          credits: faceswapModelCredits(faceswapAiModel, faceswapAiModel === "venice_qwen_edit" ? "1k" : faceswapResolution, 2),
           disabled: !faceFile || !targetFile || faceswapLoading,
-          onClick: () => void submitFaceswap(),
+          onClick: () => void runHeadSwapComposite(),
         };
       case "analyze":
         return {
@@ -5186,18 +5165,12 @@ export default function Home() {
               {/* 右カラム：設定 */}
               <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
                 <div style={panelStyle}>
-                  <div style={{ fontSize: 11, color: "#6a6258", lineHeight: 1.7 }}>
-                    {faceswapCredits()}クレジット
-                  </div>
-                </div>
-
-                <div style={panelStyle}>
                   {faceswapStatus && (
                     <div
                       style={{
                         marginBottom: 12,
                         fontSize: 12,
-                        color: faceswapStatus.includes("失敗") || faceswapStatus.includes("エラー") || faceswapStatus.includes("不足") ? "#e06060" : faceswapStatus === "完成！" ? "#4a8a6a" : "#6a6258",
+                        color: faceswapStatus.includes("失敗") || faceswapStatus.includes("エラー") || faceswapStatus.includes("不足") || faceswapStatus.includes("できませんでした") || faceswapStatus.includes("タイムアウト") ? "#e06060" : faceswapStatus === "完成！" ? "#4a8a6a" : "#6a6258",
                         background: "rgba(0,0,0,0.06)",
                         borderRadius: 8,
                         padding: "8px 12px",
@@ -5206,60 +5179,61 @@ export default function Home() {
                       {faceswapStatus}
                     </div>
                   )}
+
+                  <div style={{ ...sectionLabelStyle, marginBottom: 8 }}>モデル</div>
+                  <div style={buttonRowStyle}>
+                    {FACESWAP_MODELS.map(m => (
+                      <button
+                        key={m.id}
+                        onClick={() => setFaceswapAiModel(m.id)}
+                        disabled={faceswapLoading}
+                        style={{ ...choiceButtonStyle(faceswapAiModel === m.id), fontSize: 12 }}
+                      >
+                        {m.label}{m.id === "seedream55" ? "（おすすめ）" : ""}
+                      </button>
+                    ))}
+                  </div>
+                  <div style={{ marginTop: 8, fontSize: 11, color: "#6a6258", lineHeight: 1.6 }}>
+                    {FACESWAP_MODELS.find(m => m.id === faceswapAiModel)?.desc}
+                  </div>
+
+                  {faceswapAiModel !== "venice_qwen_edit" && (
+                    <div style={{ marginTop: 14 }}>
+                      <div style={{ ...sectionLabelStyle, marginBottom: 8 }}>解像度</div>
+                      <div style={buttonRowStyle}>
+                        {(["1k", "2k"] as EditResolution[]).map(r => (
+                          <button
+                            key={r}
+                            onClick={() => setFaceswapResolution(r)}
+                            disabled={faceswapLoading}
+                            style={{ ...choiceButtonStyle(faceswapResolution === r), fontSize: 12 }}
+                          >
+                            {r.toUpperCase()}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <div style={{ marginTop: 12, fontSize: 11, color: "#6a6258", lineHeight: 1.7 }}>
+                    料金目安: {faceswapModelCredits(faceswapAiModel, faceswapAiModel === "venice_qwen_edit" ? "1k" : faceswapResolution, 2)}クレジット（失敗した場合は消費されません）
+                  </div>
+
                   <button
-                    onClick={() => void submitFaceswap()}
+                    onClick={() => void runHeadSwapComposite()}
                     disabled={!faceFile || !targetFile || faceswapLoading}
                     style={{
                       ...actionButtonStyle,
                       width: "100%",
+                      marginTop: 10,
                       opacity: !faceFile || !targetFile || faceswapLoading ? 0.5 : 1,
                       cursor: !faceFile || !targetFile || faceswapLoading ? "not-allowed" : "pointer",
                     }}
                   >
-                    {faceswapLoading ? "処理中..." : "顔ハメする"}
+                    {faceswapLoading ? "処理中..." : "頭部を合成する"}
                   </button>
                   <div style={{ marginTop: 6, fontSize: 11, color: "#6a6258" }}>
-                    顔のパーツだけを差し替え、髪型・輪郭は体画像側のまま
-                  </div>
-
-                  <div style={{ marginTop: 16, paddingTop: 16, borderTop: "1px solid rgba(0,0,0,0.08)" }}>
-                    <div style={{ ...sectionLabelStyle, marginBottom: 8 }}>AI生成で頭部合成（髪型ごと）</div>
-                    <div style={buttonRowStyle}>
-                      {([
-                        { id: "grok", label: "Grok Imagine 2.0" },
-                        { id: "qwen", label: "Qwen Image Edit 2.0" },
-                        { id: "seedream", label: "Seedream v5 Pro" },
-                        { id: "flux", label: "FLUX.1 Kontext" },
-                      ] as { id: "grok" | "qwen" | "seedream" | "flux"; label: string }[]).map(m => (
-                        <button
-                          key={m.id}
-                          onClick={() => setFaceswapAiModel(m.id)}
-                          style={{ ...choiceButtonStyle(faceswapAiModel === m.id), fontSize: 12 }}
-                        >
-                          {m.label}
-                        </button>
-                      ))}
-                    </div>
-                    <button
-                      onClick={() => void runHeadSwapComposite()}
-                      disabled={!faceFile || !targetFile || faceswapLoading}
-                      style={{
-                        ...actionButtonStyle,
-                        width: "100%",
-                        marginTop: 10,
-                        opacity: !faceFile || !targetFile || faceswapLoading ? 0.5 : 1,
-                        cursor: !faceFile || !targetFile || faceswapLoading ? "not-allowed" : "pointer",
-                      }}
-                    >
-                      {faceswapLoading ? "処理中..." : faceswapAiModel === "qwen" ? "顔のみ合成" : "頭部から合成する"}
-                    </button>
-                    <div style={{ marginTop: 6, fontSize: 11, color: "#6a6258" }}>
-                      {faceswapAiModel === "qwen"
-                        ? "Qwen Image Edit 2.0は髪型ごとの頭部合成には対応していません。顔のみの合成になります"
-                        : faceswapAiModel === "flux"
-                        ? "FLUX.1 Kontext [pro]（fal-ai/flux-pro/kontext/multi）で頭部（髪型込み）を再合成します。顔・体型の維持に強いモデルです"
-                        : "生成AIで頭部（髪型込み）を丸ごと再合成します。仕上がりが顔ハメより変わる場合があります"}
-                    </div>
+                    体画像の体・ポーズ・服装・背景はそのままに、首から上（顔・髪型・髪色）を顔画像の頭部に置き換えて自然に合成します
                   </div>
 
                   <button onClick={resetFaceswap} style={{ ...smallButtonStyle, width: "100%", marginTop: 16 }}>

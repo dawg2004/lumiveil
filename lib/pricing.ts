@@ -154,3 +154,24 @@ export function flux2Credits(quality: "dev" | "turbo", inputImages = 1): number 
     output_megapixels: 1,
   });
 }
+
+// ---- 顔ハメタブ（FaceswapModel）----
+
+export type FaceswapModel = "seedream55" | "qwen3_spicy" | "qwen3_pro_spicy" | "venice_qwen_edit" | "grok";
+
+const FACESWAP_TAB_COST_MODEL: Record<FaceswapModel, string> = {
+  seedream55: MODEL_IDS.siraySeedream55I2I,
+  qwen3_spicy: MODEL_IDS.sirayQwenImage3EditSpicy,
+  qwen3_pro_spicy: MODEL_IDS.sirayQwenImage3ProEditSpicy,
+  venice_qwen_edit: MODEL_IDS.veniceQwenEditUncensored,
+  grok: MODEL_IDS.sirayGrokImagineImage2I2I,
+};
+
+/** 顔ハメタブでモデルを選んだときの必要クレジット数（入力は体画像 + 顔画像の 2 枚） */
+export function faceswapModelCredits(modelKey: FaceswapModel, resolution: "1k" | "2k" = "1k", inputImages = 2): number {
+  return creditsForGeneration({
+    model_id: FACESWAP_TAB_COST_MODEL[modelKey] ?? MODEL_IDS.siraySeedream55I2I,
+    resolution,
+    input_images: inputImages,
+  });
+}

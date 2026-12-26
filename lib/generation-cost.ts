@@ -53,6 +53,12 @@ export const MODEL_IDS = {
   sirayWanSeedream5I2I: "bytedance/seedream-5.0-pro-i2i-spicy",
   /** Siray（siray.ai）経由の Seedream 5.5 i2i Spicy（2026-12-13〜ステップ生成・Spicy の標準） */
   siraySeedream55I2I: "bytedance/seedream-5.5-i2i-spicy",
+  /** Siray（siray.ai）経由の Qwen Image 3 Edit Spicy（2026-12-27〜顔ハメ） */
+  sirayQwenImage3EditSpicy: "alibaba/qwen-image-3-edit-spicy",
+  /** Siray（siray.ai）経由の Qwen Image 3 Pro Edit Spicy（2026-12-27〜顔ハメ） */
+  sirayQwenImage3ProEditSpicy: "alibaba/qwen-image-3-pro-edit-spicy",
+  /** Venice AI 経由の Qwen Edit Uncensored（2026-12-27〜顔ハメ。/image/multi-edit） */
+  veniceQwenEditUncensored: "venice/qwen-edit-uncensored",
   openaiGptImage15: "gpt-image-1.5",
   atlasWan26ImageEdit: "alibaba/wan-2.6/image-edit",
   falFaceSwap: "fal-ai/face-swap",
@@ -85,6 +91,9 @@ const LABELS: Record<string, string> = {
   [MODEL_IDS.spicySeedreamEdit]: "Spicy Seedream 5.0 Pro (SpicyAPI・旧)",
   [MODEL_IDS.sirayWanSeedream5I2I]: "Spicy Seedream 5.0 Pro (Siray)",
   [MODEL_IDS.siraySeedream55I2I]: "Spicy Seedream 5.5 (Siray)",
+  [MODEL_IDS.sirayQwenImage3EditSpicy]: "Qwen Image 3 Edit Spicy (Siray)",
+  [MODEL_IDS.sirayQwenImage3ProEditSpicy]: "Qwen Image 3 Pro Edit Spicy (Siray)",
+  [MODEL_IDS.veniceQwenEditUncensored]: "Qwen Edit 無検閲 (Venice)",
   [MODEL_IDS.openaiGptImage15]: "GPT Image 1.5 (OpenAI)",
   [MODEL_IDS.atlasWan26ImageEdit]: "旧・Wan 2.6 編集 (Atlas Cloud)",
   [MODEL_IDS.falFaceSwap]: "face-swap (fal)",
@@ -182,6 +191,17 @@ export function computeGenerationCost(info: GenerationCostInfo): CostResult {
       const base = resolution === "2k" ? 0.035 : 0.02;
       return { usd: round6(base + 0.008 * inputs), estimated: false, label };
     }
+    // Siray Qwen Image 3 Edit Spicy: 1k / 2k とも $0.035 per 枚、入力画像は 1 枚ごとに $0.00345（https://siray.ai/pricing 2026-12-27 時点）
+    case MODEL_IDS.sirayQwenImage3EditSpicy:
+      return { usd: round6(0.035 + 0.00345 * inputs), estimated: false, label };
+    // Siray Qwen Image 3 Pro Edit Spicy: 1k $0.046 / 2k $0.086 per 枚、入力画像は 1 枚ごとに $0.00345（https://siray.ai/pricing 2026-12-27 時点）
+    case MODEL_IDS.sirayQwenImage3ProEditSpicy: {
+      const base = resolution === "2k" ? 0.086 : 0.046;
+      return { usd: round6(base + 0.00345 * inputs), estimated: false, label };
+    }
+    // Venice Qwen Edit Uncensored: $0.04 / edit（https://docs.venice.ai/models/qwen-edit-uncensored）
+    case MODEL_IDS.veniceQwenEditUncensored:
+      return { usd: 0.04, estimated: false, label };
     // Siray Wan 3.0 ref2v Spicy: 秒単価 480p $0.045 / 720p $0.09 / 1080p $0.18。
     // 公式: 「入力動画と出力動画の両方を秒数で課金。課金秒数 = 入力動画の長さ（最大 5 秒）+ 出力動画の長さ」。
     // 入力動画 1 秒あたりの単価は出力と同じ（表: 2 秒 480p = $0.09 + $0.045/入力秒）。

@@ -61,6 +61,26 @@ const SIRAY_SEEDREAM_DEFAULT: SiraySeedreamChoice = "5.5";
 function isSiraySeedreamChoice(value: string): value is SiraySeedreamChoice {
   return Object.prototype.hasOwnProperty.call(SIRAY_SEEDREAM_MODELS, value);
 }
+// 顔ハメタブ（mode: "headswap"）で選べる Siray の Qwen Image 3 系 Spicy。
+// POST /v1/images/generations/async → task_id をポーリング（Seedream / Grok と同じ経路）。
+// 必須: model / prompt / images（1〜3 枚）/ size（"1k" / "2k"）/ aspect_ratio（"auto" は無いので元画像に一番近い比率を選ぶ）。
+const SIRAY_QWEN3_EDIT_MODELS = {
+  qwen3_spicy: MODEL_IDS.sirayQwenImage3EditSpicy,
+  qwen3_pro_spicy: MODEL_IDS.sirayQwenImage3ProEditSpicy,
+} as const;
+type SirayQwen3Provider = keyof typeof SIRAY_QWEN3_EDIT_MODELS;
+function isSirayQwen3Provider(value: string): value is SirayQwen3Provider {
+  return Object.prototype.hasOwnProperty.call(SIRAY_QWEN3_EDIT_MODELS, value);
+}
+const SIRAY_QWEN3_ASPECT_RATIOS = [
+  "1:1", "1:2", "2:1", "1:3", "3:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "9:21", "21:9",
+] as const;
+// 顔ハメタブの Venice Qwen Edit 無検閲。POST https://api.venice.ai/api/v1/image/multi-edit（同期・応答は画像バイナリ）。
+const VENICE_MULTI_EDIT_URL = "https://api.venice.ai/api/v1/image/multi-edit";
+const VENICE_QWEN_EDIT_MODEL = "qwen-edit-uncensored";
+// qwen-edit-uncensored のプロンプト上限（GET /models?type=inpaint の promptCharacterLimit）
+const VENICE_QWEN_EDIT_PROMPT_LIMIT = 1500;
+const VENICE_EDIT_TIMEOUT_MS = 180_000;
 const SIRAY_POLL_TIMEOUT_MS = 180_000;
 // 画像編集タブで 1 回の実行で出せる最大枚数
 const MAX_OUTPUT_COUNT = 4;
@@ -314,7 +334,8 @@ async function runSirayEditOnce(
   size: string,
   prompt: string,
   model: string,
-  extraBody?: Record<string, unknown>
+  extraBody?: Record<string, unknown>,
+  resultLabel = "Grok"
 ): Promise<{ url: string; revisedPrompt: string }> {
   const submitted = await submitSirayTask(apiKey, "image", extraBody ?? {
     model,
@@ -330,12 +351,12 @@ async function runSirayEditOnce(
 
   const resultResponse = await fetchSirayOutput(resultUrl, apiKey);
   if (!resultResponse.ok) {
-    throw new Error((extraBody ? "Grok編集" : "Spicy編集") + "の結果画像の取得に失敗しました。(" + resultResponse.status + ")");
+    throw new Error((extraBody ? resultLabel + "編集" : "Spicy編集") + "の結果画像の取得に失敗しました。(" + resultResponse.status + ")");
   }
 
   const resultBuffer = Buffer.from(await resultResponse.arrayBuffer());
   if (await isMostlyBlackImage(resultBuffer)) {
-    throw new Error((extraBody ? "Grok" : "Spicy") + "側の安全フィルターで編集できませんでした（黒い画像が返されました）。露出や性的表現を弱めるか、別のモデルで試してください。");
+    throw new Error((extraBody ? resultLabel : "Spicy") + "側の安全フィルターで編集できませんでした（黒い画像が返されました）。露出や性的表現を弱めるか、別のモデルで試してください。");
   }
 
   const contentType = resultResponse.headers.get("content-type") || "image/jpeg";
@@ -347,6 +368,131 @@ async function runSirayEditOnce(
     url = resultUrl;
   }
 
+  return { url, revisedPrompt: "" };
+}
+
+function ratioValue(ratio: string): number {
+  const [w, h] = ratio.split(":").map(Number);
+  return w / h;
+}
+
+/** 入力画像（1 枚目 = 体画像）の縦横比に最も近い比率を候補から選ぶ。取得できなければ "1:1"。 */
+async function pickClosestAspectRatio(file: File, candidates: readonly string[]): Promise<string> {
+  try {
+    const meta = await sharp(Buffer.from(await file.arrayBuffer())).metadata();
+    let width = meta.width ?? 0;
+    let height = meta.height ?? 0;
+    if ((meta.orientation ?? 1) >= 5) [width, height] = [height, width];
+    if (width > 0 && height > 0) {
+      const target = Math.log(width / height);
+      let best = candidates[0];
+      let bestDiff = Infinity;
+      for (const candidate of candidates) {
+        const diff = Math.abs(Math.log(ratioValue(candidate)) - target);
+        if (diff < bestDiff) {
+          best = candidate;
+          bestDiff = diff;
+        }
+      }
+      return best;
+    }
+  } catch (error) {
+    console.error("Aspect ratio detection failed", getErrorMessage(error));
+  }
+  return "1:1";
+}
+
+/** 画面で比率を指定していればそれ、"auto"（未指定）なら 1 枚目の画像に一番近い比率。 */
+async function resolveQwen3AspectRatio(file: File, aspectRatio: EditAspectRatio): Promise<string> {
+  if (aspectRatio !== "auto") {
+    return (SIRAY_QWEN3_ASPECT_RATIOS as readonly string[]).includes(aspectRatio) ? aspectRatio : "1:1";
+  }
+  return pickClosestAspectRatio(file, SIRAY_QWEN3_ASPECT_RATIOS);
+}
+
+function veniceEditErrorMessage(status: number, body: string): string {
+  let detail = body;
+  try {
+    const parsed = JSON.parse(body) as { error?: string | { message?: string }; message?: string; details?: unknown };
+    const nested = typeof parsed.error === "string" ? parsed.error : parsed.error?.message;
+    detail = nested || parsed.message || body;
+  } catch {
+    // noop
+  }
+  const redacted = String(detail).replace(/data:image\/[^"'\\s]+/g, "[uploaded image]");
+  if (status === 401 || status === 403) {
+    return "Venice の API キーが無効です。VENICE_API_KEY を確認してください。クレジットは消費されていません。";
+  }
+  if (status === 402) {
+    return "Venice の残高が不足しています。Venice 側でチャージしてください。クレジットは消費されていません。";
+  }
+  if (status === 429) {
+    return "Venice が混み合っています。しばらく待ってから再度お試しください。クレジットは消費されていません。";
+  }
+  return `Venice の編集に失敗しました。(${status}) ${redacted.slice(0, 240)} クレジットは消費されていません。`;
+}
+
+// Venice /image/multi-edit: JSON で画像 URL（または base64）を渡し、結果は画像バイナリで同期的に返る。
+// 結果は R2 に保存して URL を返す（Siray と同じ流れ。保存に失敗した場合は data URL で返す）。
+async function runVeniceMultiEdit(
+  apiKey: string,
+  imageUrls: string[],
+  prompt: string,
+  aspectRatio: EditAspectRatio
+): Promise<{ url: string; revisedPrompt: string }> {
+  const body: Record<string, unknown> = {
+    modelId: VENICE_QWEN_EDIT_MODEL,
+    prompt: prompt.slice(0, VENICE_QWEN_EDIT_PROMPT_LIMIT),
+    images: imageUrls,
+    output_format: "jpeg",
+    // 成人向け表現をぼかさない（キー側の safeMode 設定に左右されないように明示する）
+    safe_mode: false,
+  };
+  // "auto"（未指定）は送らず、Venice 側で 1 枚目の画像から一番近い比率を推定させる
+  if (aspectRatio !== "auto") body.aspect_ratio = aspectRatio;
+
+  let response: Response;
+  try {
+    response = await fetch(VENICE_MULTI_EDIT_URL, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer " + apiKey,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(VENICE_EDIT_TIMEOUT_MS),
+    });
+  } catch (error) {
+    if (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")) {
+      throw new Error("Venice の編集がタイムアウトしました。クレジットは消費されていません。もう一度お試しください。");
+    }
+    throw new Error("Venice への通信に失敗しました。クレジットは消費されていません。");
+  }
+
+  const contentType = response.headers.get("content-type") || "";
+  if (!response.ok || !contentType.startsWith("image/")) {
+    const text = await response.text();
+    throw new Error(veniceEditErrorMessage(response.status, text));
+  }
+  if (response.headers.get("x-venice-is-content-violation") === "true") {
+    throw new Error("Venice 側のコンテンツポリシーにより編集できませんでした。クレジットは消費されていません。別のモデルで試してください。");
+  }
+
+  const resultBuffer = Buffer.from(await response.arrayBuffer());
+  if (resultBuffer.length === 0) {
+    throw new Error("Venice から結果画像が返りませんでした。クレジットは消費されていません。");
+  }
+  if (await isMostlyBlackImage(resultBuffer)) {
+    throw new Error("Venice 側の安全フィルターで編集できませんでした（黒い画像が返されました）。クレジットは消費されていません。別のモデルで試してください。");
+  }
+
+  let url: string;
+  try {
+    url = await uploadBufferToStorage(resultBuffer, contentType, "image");
+  } catch (err) {
+    console.error("Venice edit storage upload failed, returning data URL:", getErrorMessage(err));
+    url = `data:${contentType};base64,${resultBuffer.toString("base64")}`;
+  }
   return { url, revisedPrompt: "" };
 }
 
@@ -489,6 +635,8 @@ export async function POST(req: NextRequest) {
       providerRaw === "seedream" ? "seedream" :
       providerRaw === "flux" ? "flux" :
       isFlux2Provider(providerRaw) ? providerRaw :
+      isSirayQwen3Provider(providerRaw) ? providerRaw :
+      providerRaw === "venice_qwen_edit" ? "venice_qwen_edit" :
       "grok";
     // 顔ハメページの「AI生成で頭部合成」から呼ばれた場合は "headswap"
     const mode = String(formData.get("mode") ?? "") === "headswap" ? "headswap" : "edit";
@@ -533,7 +681,11 @@ export async function POST(req: NextRequest) {
     // 複数枚のときは「1 枚あたり × 枚数」を事前に確認し、実際に消費するのは成功した枚数ぶんだけ。
     let creditsPerImage = 1;
 
-    const fullPrompt = `${FACE_PRESERVATION_PROMPT}\n${WATERMARK_REMOVAL_PROMPT}\n\n${prompt}`;
+    // 顔ハメ（頭部合成）は「1 枚目の人物の顔を 2 枚目の頭部に置き換える」指示なので、
+    // 「入力画像の人物をそのまま維持する」顔維持プロンプトを付けると指示が矛盾する。頭部合成では付けない。
+    const fullPrompt = mode === "headswap"
+      ? `${WATERMARK_REMOVAL_PROMPT}\n\n${prompt}`
+      : `${FACE_PRESERVATION_PROMPT}\n${WATERMARK_REMOVAL_PROMPT}\n\n${prompt}`;
 
     // 追加の入力画像: ref_files があればそれを使い、無ければ従来の file2（ステップ生成・顔ハメ）を使う。
     // 空のファイル（未選択の input が送る size 0 の File）は無視する。
@@ -544,7 +696,10 @@ export async function POST(req: NextRequest) {
     if (refFiles.length > MAX_REFERENCE_IMAGES) {
       return NextResponse.json({ error: "リファレンス写真は最大" + MAX_REFERENCE_IMAGES + "枚までです。" }, { status: 400 });
     }
-    const extraFiles: File[] = refFiles.length > 0 ? refFiles : file2 instanceof File ? [file2] : [];
+    const extraFiles: File[] = refFiles.length > 0 ? refFiles : file2 instanceof File && file2.size > 0 ? [file2] : [];
+    if (mode === "headswap" && extraFiles.length === 0) {
+      return NextResponse.json({ error: "顔画像（合成する頭部の画像）を選択してください。" }, { status: 400 });
+    }
     // 元画像 + 追加画像（最大 4 枚）。各プロバイダーへこの順番で渡す。
     const inputFiles: File[] = [file, ...extraFiles];
 
@@ -579,6 +734,67 @@ export async function POST(req: NextRequest) {
       const prepared = await prepareSirayEdit(files, resolution, aspectRatio);
       outputs = await runParallel(outputCount, () =>
         runSirayEditOnce(SIRAY_KEY, prepared.imageUrls, prepared.size, fullPrompt, seedreamModel)
+      );
+    } else if (isSirayQwen3Provider(provider)) {
+      // Qwen Image 3 Edit Spicy / Qwen Image 3 Pro Edit Spicy（Siray）
+      const SIRAY_KEY = process.env.SIRAY_API_KEY;
+      if (!SIRAY_KEY) {
+        return NextResponse.json({ error: "SIRAY_API_KEY is not configured" }, { status: 500 });
+      }
+      if (inputFiles.length > 3) {
+        return NextResponse.json({ error: "Qwen Image 3 は入力画像を最大3枚まで受け付けます。" }, { status: 400 });
+      }
+
+      const qwen3Model = SIRAY_QWEN3_EDIT_MODELS[provider];
+      const qwen3Size = resolution === "2k" ? "2k" : "1k";
+      costInfo = {
+        model_id: qwen3Model,
+        resolution: qwen3Size,
+        input_images: inputFiles.length,
+      };
+      creditsPerImage = creditsForGeneration(costInfo);
+      if (currentCredits < creditsPerImage * outputCount) {
+        return NextResponse.json({ error: insufficientCreditsMessage(creditsPerImage * outputCount, currentCredits) }, { status: 402 });
+      }
+
+      const imageUrls = await uploadFilesForSiray(inputFiles);
+      const qwen3Body = {
+        model: qwen3Model,
+        prompt: fullPrompt,
+        images: imageUrls,
+        size: qwen3Size,
+        aspect_ratio: await resolveQwen3AspectRatio(file, aspectRatio),
+        n: 1,
+        // 頭部合成の指示が書き換えられないよう、プロンプトの自動拡張は無効にする
+        prompt_expansion_enable: false,
+      };
+      outputs = await runParallel(outputCount, () =>
+        runSirayEditOnce(SIRAY_KEY, imageUrls, qwen3Size, fullPrompt, qwen3Model, qwen3Body, "Qwen Image 3")
+      );
+    } else if (provider === "venice_qwen_edit") {
+      // Venice Qwen Edit 無検閲（/image/multi-edit）
+      const VENICE_KEY = process.env.VENICE_API_KEY;
+      if (!VENICE_KEY) {
+        return NextResponse.json({ error: "VENICE_API_KEY が設定されていません（Vercel の環境変数に追加してください）。クレジットは消費されていません。" }, { status: 500 });
+      }
+      if (inputFiles.length > 3) {
+        return NextResponse.json({ error: "Venice Qwen Edit は入力画像を最大3枚まで受け付けます。" }, { status: 400 });
+      }
+
+      costInfo = {
+        model_id: MODEL_IDS.veniceQwenEditUncensored,
+        resolution: "1k",
+        input_images: inputFiles.length,
+      };
+      creditsPerImage = creditsForGeneration(costInfo);
+      if (currentCredits < creditsPerImage * outputCount) {
+        return NextResponse.json({ error: insufficientCreditsMessage(creditsPerImage * outputCount, currentCredits) }, { status: 402 });
+      }
+
+      // 入力画像は R2 に保存した URL を渡す（Siray と同じ）
+      const imageUrls = await uploadFilesForSiray(inputFiles);
+      outputs = await runParallel(outputCount, () =>
+        runVeniceMultiEdit(VENICE_KEY, imageUrls, fullPrompt, aspectRatio)
       );
     } else if (provider === "grok") {
       // Grok Imagine 2.0: Siray 経由（API キーは環境変数から取得する。コードに直書きしない）
