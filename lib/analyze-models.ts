@@ -26,12 +26,12 @@ export const ANALYZE_MODELS: readonly AnalyzeModelConfig[] = [
   },
   {
     id: "grok-4.1-fast",
-    label: "Grok 4.1 Fast（おすすめ・Spicy向き）",
+    label: "Grok 4.1 Fast（おすすめ）",
     note: "Siray・高精度",
     provider: "siray",
     modelId: "x-ai/grok-4.1-fast-non-reasoning",
     credits: 1,
-    supportsSpicy: true,
+    supportsSpicy: false,
   },
   {
     id: "gemini-3-flash",
@@ -40,7 +40,7 @@ export const ANALYZE_MODELS: readonly AnalyzeModelConfig[] = [
     provider: "siray",
     modelId: "google/gemini-3-flash-preview",
     credits: 1,
-    supportsSpicy: true,
+    supportsSpicy: false,
   },
   {
     id: "gemini-3.1-pro",
@@ -49,7 +49,7 @@ export const ANALYZE_MODELS: readonly AnalyzeModelConfig[] = [
     provider: "siray",
     modelId: "google/gemini-3.1-pro-preview",
     credits: 2,
-    supportsSpicy: true,
+    supportsSpicy: false,
   },
   {
     id: "claude-sonnet-4.6",
@@ -58,7 +58,7 @@ export const ANALYZE_MODELS: readonly AnalyzeModelConfig[] = [
     provider: "siray",
     modelId: "anthropic/claude-sonnet-4.6",
     credits: 2,
-    supportsSpicy: true,
+    supportsSpicy: false,
   },
   {
     id: "venice-deepseek-v4.1-flash-uncensored",
@@ -90,7 +90,7 @@ export const ANALYZE_MODELS: readonly AnalyzeModelConfig[] = [
 ] as const;
 
 export const DEFAULT_ANALYZE_MODEL_ID = "moondream";
-export const SPICY_DEFAULT_ANALYZE_MODEL_ID = "grok-4.1-fast";
+export const SPICY_DEFAULT_ANALYZE_MODEL_ID = "venice-deepseek-v4.1-flash-uncensored";
 
 export const ANALYZE_MODES: readonly { id: AnalyzeMode; label: string }[] = [
   { id: "normal", label: "通常解析" },
@@ -108,7 +108,7 @@ export function parseAnalyzeMode(raw: unknown): AnalyzeMode | null {
   return null;
 }
 
-/** そのモードでモデルを使えるか。Spicy 解析は Siray / Venice モデル専用（fal の Moondream は不可）。 */
+/** そのモードでモデルを使えるか。Spicy 解析は Venice の無検閲 3 モデルのみ（Moondream / Grok / Gemini / Claude は不可）。 */
 export function isAnalyzeModelAvailable(model: AnalyzeModelConfig, mode: AnalyzeMode): boolean {
   if (mode === "spicy") return (model.provider === "siray" || model.provider === "venice") && model.supportsSpicy;
   return true;
