@@ -3135,7 +3135,7 @@ export default function Home() {
                       fontSize: 16,
                     }}
                   >
-                    {/* Spicy 解析では Spicy 対応モデル（Siray / Venice）のみ表示する */}
+                    {/* Spicy 解析では Spicy 対応の 3 モデル（Venice の無検閲 3 モデル）のみ表示する */}
                     {ANALYZE_MODELS.filter(model => isAnalyzeModelAvailable(model, analyzeMode)).map(model => (
                       <option key={model.id} value={model.id}>
                         {model.label}・{analyzeCreditsLabel(model.credits)}

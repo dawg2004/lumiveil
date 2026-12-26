@@ -140,7 +140,7 @@ function looksLikeRefusal(text: string): boolean {
 
 function refusalMessage(mode: AnalyzeMode): string {
   return mode === "spicy"
-    ? "AI がこの画像の解析を拒否しました。クレジットは消費されていません。Spicy 解析では「Grok 4.1 Fast」をお試しください。"
+    ? "AI がこの画像の解析を拒否しました。クレジットは消費されていません。Spicy 解析では「Venice Uncensored 1.2」をお試しください。"
     : "AI がこの画像の解析を拒否しました。クレジットは消費されていません。別のモデルをお試しください。";
 }
 
@@ -642,11 +642,12 @@ export async function POST(req: NextRequest) {
     if (!mode) {
       return NextResponse.json({ error: "不明な解析モードです" }, { status: 400 });
     }
-    if (mode === "spicy" && model.provider === "fal") {
-      return NextResponse.json({ error: "Spicy 解析は Siray / Venice モデル専用です。Grok 4.1 Fast や Venice の無検閲モデルなどを選択してください。" }, { status: 400 });
-    }
+    // Spicy 解析は Venice の無検閲 3 モデルのみ許可（Moondream / Grok / Gemini / Claude は拒否）
     if (!isAnalyzeModelAvailable(model, mode)) {
-      return NextResponse.json({ error: "このモデルは選択中の解析モードでは使用できません" }, { status: 400 });
+      return NextResponse.json(
+        { error: "このモデルは Spicy 解析では使用できません。Spicy 解析では「DeepSeek V4.1 Flash Uncensored」「Qwen 3.8 27B Uncensored」「Venice Uncensored 1.2」のいずれかを選択してください。" },
+        { status: 400 }
+      );
     }
 
     const creditsCost = model.credits;
