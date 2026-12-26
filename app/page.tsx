@@ -112,7 +112,7 @@ function castPhotosOf(avatar: RegisteredAvatar): string[] {
   return avatar.face_image_url ? [avatar.face_image_url] : [];
 }
 
-type CastPickerTarget = "edit" | "edit-ref" | "video" | "video-end" | "video-ref";
+type CastPickerTarget = "edit" | "edit-ref" | "video" | "video-end" | "video-ref" | "faceswap-face" | "faceswap-body";
 // 画像編集タブで元画像に追加できるリファレンス写真の最大枚数
 const MAX_EDIT_REF_PHOTOS = 3;
 type AnalyzeHistoryResult = {
@@ -1523,6 +1523,8 @@ export default function Home() {
       target === "edit-ref" ? "edit-ref-file" :
       target === "video" ? "video-source-file" :
       target === "video-end" ? "video-end-file" :
+      target === "faceswap-face" ? "faceswap-face-file" :
+      target === "faceswap-body" ? "faceswap-body-file" :
       "video-ref-image-file";
     const input = document.getElementById(id) as HTMLInputElement | null;
     setCastPicker(null);
@@ -1558,6 +1560,16 @@ export default function Home() {
             setVideoFrameMessage("");
             setVideoEndImage(files[0]);
           }
+        } else if (target === "faceswap-face") {
+          setFaceFile(files[0]);
+          setFaceSrc(URL.createObjectURL(files[0]));
+          setFaceswapResult(null);
+          setFaceswapStatus(label + "を顔画像に設定しました。");
+        } else if (target === "faceswap-body") {
+          setTargetFile(files[0]);
+          setTargetSrc(URL.createObjectURL(files[0]));
+          setFaceswapResult(null);
+          setFaceswapStatus(label + "を体画像に設定しました。");
         } else if (target === "video-ref") {
           const maxExtra = MAX_REF_IMAGES - 1;
           const errors: string[] = [];
@@ -1579,6 +1591,7 @@ export default function Home() {
         const message = error instanceof Error ? error.message : "キャスト画像を読み込めませんでした。";
         if (target === "edit") setEditStatus(message);
         else if (target === "edit-ref") setEditStatus(message);
+        else if (target === "faceswap-face" || target === "faceswap-body") setFaceswapStatus(message);
         else if (target === "video-end") setVideoFrameMessage(message);
         else if (target === "video-ref") setVideoRefMessage(message);
         else setVideoStatus(message);
@@ -5030,66 +5043,24 @@ export default function Home() {
                 {/* 顔画像 */}
                 <DropZone onFile={file => { setFaceFile(file); setFaceSrc(URL.createObjectURL(file)); setFaceswapResult(null); setFaceswapStatus(""); }} style={panelStyle}>
                   <div style={sectionLabelStyle}>顔画像（元の顔）</div>
-                  <label style={uploadButtonStyle}>
-                    顔画像を選択する
-                    <input
-                      type="file"
-                      accept="image/*"
-                      style={{ display: "none" }}
-                      onChange={e => {
-                        const file = e.target.files?.[0];
-                        if (!file) return;
-                        setFaceFile(file);
-                        setFaceSrc(URL.createObjectURL(file));
-                        setFaceswapResult(null);
-                        setFaceswapStatus("");
-                      }}
-                    />
-                  </label>
-                  {/* キャストから選択 */}
-                  {avatars.length > 0 && (
-                    <div style={{ marginTop: 14 }}>
-                      <div style={{ ...sectionLabelStyle, marginBottom: 8 }}>登録済みキャストから選択</div>
-                      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(90px, 1fr))", gap: 8 }}>
-                        {avatars.map(avatar => (
-                          <button
-                            key={`face-${avatar.id}`}
-                            onClick={async () => {
-                              if (!avatar.face_image_url || faceswapLoading) return;
-                              try {
-                                const file = await imageUrlToFile(avatar.face_image_url, avatar.name);
-                                setFaceFile(file);
-                                setFaceSrc(URL.createObjectURL(file));
-                                setFaceswapResult(null);
-                                setFaceswapStatus("");
-                              } catch {
-                                setFaceswapStatus("キャスト画像を読み込めませんでした");
-                              }
-                            }}
-                            disabled={!avatar.face_image_url || faceswapLoading}
-                            style={{
-                              padding: 0,
-                              overflow: "hidden",
-                              borderRadius: 8,
-                              border: faceFile && faceSrc === avatar.face_image_url ? "2px solid #b84242" : "1px solid #a89e8e",
-                              background: "rgba(0,0,0,0.06)",
-                              cursor: !avatar.face_image_url || faceswapLoading ? "not-allowed" : "pointer",
-                              opacity: !avatar.face_image_url || faceswapLoading ? 0.5 : 1,
-                            }}
-                          >
-                            <div style={{ aspectRatio: "1 / 1", background: "#111" }}>
-                              {avatar.face_image_url && (
-                                <img src={avatar.face_image_url} alt={avatar.name} style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }} />
-                              )}
-                            </div>
-                            <div style={{ padding: "5px 6px", color: "#111", fontSize: 10, fontWeight: 500, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-                              {avatar.name}
-                            </div>
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
+                  <button type="button" disabled={faceswapLoading} style={{ ...uploadButtonStyle, fontFamily: "inherit" }} onClick={() => setCastPicker({ target: "faceswap-face", castId: null })}>
+                    顔画像を選択する（端末 / 登録キャスト）
+                  </button>
+                  <input
+                    id="faceswap-face-file"
+                    type="file"
+                    accept="image/*"
+                    style={{ display: "none" }}
+                    onChange={e => {
+                      const file = e.target.files?.[0];
+                      if (!file) return;
+                      setFaceFile(file);
+                      setFaceSrc(URL.createObjectURL(file));
+                      setFaceswapResult(null);
+                      setFaceswapStatus("");
+                      e.target.value = "";
+                    }}
+                  />
                   {faceSrc && (
                     <div style={{ marginTop: 12, borderRadius: 10, overflow: "hidden", background: "#000", border: "1px solid rgba(255,255,255,0.08)" }}>
                       <img src={faceSrc} alt="顔画像" style={{ width: "100%", maxHeight: 280, objectFit: "contain", display: "block" }} />
@@ -5100,22 +5071,24 @@ export default function Home() {
                 {/* 体画像 */}
                 <DropZone onFile={file => { setTargetFile(file); setTargetSrc(URL.createObjectURL(file)); setFaceswapResult(null); setFaceswapStatus(""); }} style={panelStyle}>
                   <div style={sectionLabelStyle}>体画像（合成先）</div>
-                  <label style={uploadButtonStyle}>
-                    体画像を選択する
-                    <input
-                      type="file"
-                      accept="image/*"
-                      style={{ display: "none" }}
-                      onChange={e => {
-                        const file = e.target.files?.[0];
-                        if (!file) return;
-                        setTargetFile(file);
-                        setTargetSrc(URL.createObjectURL(file));
-                        setFaceswapResult(null);
-                        setFaceswapStatus("");
-                      }}
-                    />
-                  </label>
+                  <button type="button" disabled={faceswapLoading} style={{ ...uploadButtonStyle, fontFamily: "inherit" }} onClick={() => setCastPicker({ target: "faceswap-body", castId: null })}>
+                    体画像を選択する（端末 / 登録キャスト）
+                  </button>
+                  <input
+                    id="faceswap-body-file"
+                    type="file"
+                    accept="image/*"
+                    style={{ display: "none" }}
+                    onChange={e => {
+                      const file = e.target.files?.[0];
+                      if (!file) return;
+                      setTargetFile(file);
+                      setTargetSrc(URL.createObjectURL(file));
+                      setFaceswapResult(null);
+                      setFaceswapStatus("");
+                      e.target.value = "";
+                    }}
+                  />
                   {targetSrc && (
                     <div style={{ marginTop: 12, borderRadius: 10, overflow: "hidden", background: "#000", border: "1px solid rgba(255,255,255,0.08)", position: "relative" }}>
                       <img src={targetSrc} alt="体画像" style={{ width: "100%", maxHeight: 280, objectFit: "contain", display: "block" }} />
@@ -5954,6 +5927,8 @@ export default function Home() {
           castPicker?.target === "edit-ref" ? "リファレンス写真を追加（画像編集）" :
           castPicker?.target === "video-end" ? "エンド画像を選ぶ" :
           castPicker?.target === "video-ref" ? "参照画像を追加" :
+          castPicker?.target === "faceswap-face" ? "顔画像を選ぶ（顔ハメ）" :
+          castPicker?.target === "faceswap-body" ? "体画像を選ぶ（顔ハメ）" :
           "元画像を選ぶ（動画生成）"
         }
         casts={avatars.map(a => ({ id: a.id, name: a.name, photos: castPhotosOf(a) }))}
