@@ -14,6 +14,8 @@ type Props = {
   message: string;
   onMessage: (m: string) => void;
   disabled: boolean;
+  /** 指定すると「エンド画像を追加」で端末のファイル選択ではなく、この選択シート（端末／登録キャスト）を開く */
+  onRequestEndImage?: () => void;
 };
 
 const selectStyle: CSSProperties = {
@@ -37,7 +39,7 @@ const noteStyle: CSSProperties = { marginTop: 6, fontSize: 11, color: "#6a6258",
  * リファレンス（既定・ref2v）: 参照画像・参照動画と一緒に使う。
  * スタートフレーム（i2v）: 元画像を動画の 1 コマ目にする。エンドフレーム（任意）で最後のコマも指定できる。
  */
-export function VideoFrameModePanel({ mode, onModeChange, endImage, onEndImageChange, message, onMessage, disabled }: Props) {
+export function VideoFrameModePanel({ mode, onModeChange, endImage, onEndImageChange, message, onMessage, disabled, onRequestEndImage }: Props) {
   const endInput = useRef<HTMLInputElement>(null);
   const endUrl = useMemo(() => (endImage ? URL.createObjectURL(endImage) : null), [endImage]);
   useEffect(() => () => { if (endUrl) URL.revokeObjectURL(endUrl); }, [endUrl]);
@@ -91,6 +93,7 @@ export function VideoFrameModePanel({ mode, onModeChange, endImage, onEndImageCh
             type="file"
             accept="image/jpeg,image/png,image/webp"
             style={{ display: "none" }}
+            id="video-end-file"
             onChange={e => { pickEnd(e.target.files); e.target.value = ""; }}
           />
           {endImage && endUrl ? (
@@ -114,7 +117,7 @@ export function VideoFrameModePanel({ mode, onModeChange, endImage, onEndImageCh
             <button
               type="button"
               disabled={disabled}
-              onClick={() => endInput.current?.click()}
+              onClick={() => (onRequestEndImage ? onRequestEndImage() : endInput.current?.click())}
               style={{ marginTop: 8, display: "flex", alignItems: "center", justifyContent: "center", width: "100%", minHeight: 44, borderRadius: 8, background: "#b0a898", border: "1px solid #a89e8e", color: "#111", fontWeight: 500, fontSize: 12, cursor: disabled ? "not-allowed" : "pointer", opacity: disabled ? 0.5 : 1 }}
             >
               ＋ エンド画像を追加
