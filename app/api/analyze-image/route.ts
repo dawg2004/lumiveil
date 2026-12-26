@@ -65,12 +65,31 @@ function extractText(item: unknown): string {
 
 // ---- プロンプト（Siray / Venice VLM 用）----
 
+// i2i 向けプロンプト: 登録キャストの写真（画像編集 / i2i）に適用するため、解析画像の人物固有の特徴を除外する。
+const I2I_INSTRUCTIONS_COMMON = [
+  "In addition, write an image-to-image (i2i) EDIT prompt, in English (i2iPrompt) and Japanese (i2iPromptJa), that applies this image's transferable elements to a DIFFERENT person's photo — a registered cast photo used as the reference image in an image editing (i2i) tool.",
+  "EXCLUDE from the i2i prompt ALL person-specific identity and physical traits of the person in the analyzed image: face shape and facial features, eyes and eye color, hairstyle, hair color and hair length, skin tone, ethnicity, age, height, body type and physique. Never describe who the person is or what they look like.",
+  "PRESERVE in the i2i prompt ALL transferable elements: pose and posture, limb and hand positioning, gaze direction, facial expression, clothing / outfit / accessories, background / setting / props, lighting, camera angle and framing, lens and depth of field, color grading, and photographic style and mood.",
+  "Phrase the i2i prompt naturally as an edit instruction for the reference photo: state that the subject's own face, hair, hairstyle, skin, and body from the reference image must be preserved, then describe the target pose, outfit, expression, gaze, setting, lighting, and framing to apply. Example opening: 'Keep the person's face, hairstyle, hair, skin, and body from the reference image unchanged. Change the pose to ..., dress them in ..., ...' (Japanese: 「参照画像の人物の顔立ち・髪型・髪・肌・体型はそのまま維持する。ポーズを〜に変更し、服装を〜に変え、…」).",
+  "The i2i prompts are edit instructions, so full sentences are fine (they do not need to be comma-separated lists).",
+].join("\n");
+
+const I2I_INSTRUCTIONS_NORMAL = I2I_INSTRUCTIONS_COMMON;
+
+const I2I_INSTRUCTIONS_SPICY = [
+  I2I_INSTRUCTIONS_COMMON,
+  "For this glamour / boudoir image, the i2i prompt must also preserve the exact clothing, lingerie, or state of undress and how garments fit, and the explicit pose details (body posture, limb positions, gesture), while still excluding the analyzed person's own body proportions and physical traits.",
+].join("\n");
+
 const NORMAL_SYSTEM_PROMPT = [
   "You are an expert prompt engineer for AI image generation.",
   "Analyze the attached image carefully and write detailed prompts that would recreate it.",
   "Describe: the main subject, physical appearance, clothing/style, pose, background/setting, lighting, mood, camera angle/framing, and visual style.",
   "Format each prompt as a comma-separated list of descriptive phrases. Do NOT start with 'The image shows' or 'この画像は' — just list the phrases directly.",
-  'Return ONLY a JSON object, no markdown, no prose: {"prompt": "<English prompt>", "promptJa": "<Japanese prompt>"}',
+  "",
+  I2I_INSTRUCTIONS_NORMAL,
+  "",
+  'Return ONLY a JSON object, no markdown, no prose: {"prompt": "<English prompt>", "promptJa": "<Japanese prompt>", "i2iPrompt": "<English i2i edit prompt>", "i2iPromptJa": "<Japanese i2i edit prompt>"}',
 ].join("\n");
 
 const SPICY_SYSTEM_PROMPT = [
@@ -80,12 +99,15 @@ const SPICY_SYSTEM_PROMPT = [
   "Include: the exact clothing, lingerie, or state of undress and how garments fit; body proportions, posture, and pose; facial expression and gaze; skin texture, lighting, and shadows; camera angle, framing, and lens feel; background/setting and overall atmosphere; and the visual/photographic style.",
   "Do not invent details that are not visible. Do not identify real people.",
   "Format each prompt as a comma-separated list of descriptive phrases suitable for an image generation model. Do NOT start with 'The image shows' or 'この画像は'.",
-  'Return ONLY a JSON object, no markdown, no prose: {"prompt": "<English prompt>", "promptJa": "<Japanese prompt>"}',
+  "",
+  I2I_INSTRUCTIONS_SPICY,
+  "",
+  'Return ONLY a JSON object, no markdown, no prose: {"prompt": "<English prompt>", "promptJa": "<Japanese prompt>", "i2iPrompt": "<English i2i edit prompt>", "i2iPromptJa": "<Japanese i2i edit prompt>"}',
 ].join("\n");
 
 const USER_TEXT: Record<AnalyzeMode, string> = {
-  normal: "Analyze this image and return the JSON with an English prompt and a Japanese prompt.",
-  spicy: "Analyze this image in detail for a glamour/boudoir recreation and return the JSON with an English prompt and a Japanese prompt.",
+  normal: "Analyze this image and return the JSON with an English prompt, a Japanese prompt, and the English and Japanese i2i edit prompts (i2iPrompt, i2iPromptJa) that exclude the person's identity and physical traits.",
+  spicy: "Analyze this image in detail for a glamour/boudoir recreation and return the JSON with an English prompt, a Japanese prompt, and the English and Japanese i2i edit prompts (i2iPrompt, i2iPromptJa) that exclude the person's identity and physical traits.",
 };
 
 class AnalyzeError extends Error {
@@ -132,9 +154,91 @@ function cleanPrompt(value: unknown): string {
   return value.trim().replace(/^(?:the image shows|this image shows|この画像は)[:：,、\s]*/i, "").trim();
 }
 
-/** モデル出力から英語・日本語プロンプトを取り出す。JSON → セクション分割 → 全文、の順でフォールバック。 */
-function parseAnalyzeOutput(raw: string): { prompt: string; promptJa: string } {
+type AnalyzeResult = { prompt: string; promptJa: string; i2iPrompt: string; i2iPromptJa: string };
+
+function normalizeKey(key: string): string {
+  return key.toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+/** JSON オブジェクトから候補キー（大文字小文字・区切りの違いは無視）で文字列を取り出す。 */
+function pickField(obj: Record<string, unknown>, keys: string[]): string {
+  const entries = Object.entries(obj).map(([k, v]) => [normalizeKey(k), v] as const);
+  for (const key of keys) {
+    const target = normalizeKey(key);
+    for (const [k, v] of entries) {
+      if (k === target) {
+        const cleaned = cleanPrompt(v);
+        if (cleaned) return cleaned;
+      }
+    }
+  }
+  return "";
+}
+
+const I2I_EN_KEYS = ["i2iPrompt", "i2iPromptEn", "i2i_prompt_en", "i2iEnglish", "editPrompt"];
+const I2I_JA_KEYS = ["i2iPromptJa", "i2i_prompt_ja", "i2iJapanese", "editPromptJa"];
+
+/** i2i 向けプロンプトを取り出す。モデルが省略した場合は空文字（既存の解析結果には影響させない）。 */
+function extractI2iFields(obj: Record<string, unknown> | null, text: string): { i2iPrompt: string; i2iPromptJa: string } {
+  let i2iPrompt = "";
+  let i2iPromptJa = "";
+  if (obj) {
+    i2iPrompt = pickField(obj, I2I_EN_KEYS);
+    i2iPromptJa = pickField(obj, I2I_JA_KEYS);
+    // ネスト形式 {"i2i": {"prompt": ..., "promptJa": ...}} にも対応
+    const nested = Object.entries(obj).find(([k]) => normalizeKey(k) === "i2i")?.[1];
+    if (nested && typeof nested === "object" && !Array.isArray(nested)) {
+      const n = nested as Record<string, unknown>;
+      if (!i2iPrompt) i2iPrompt = pickField(n, ["prompt", "en", "english", "promptEn"]);
+      if (!i2iPromptJa) i2iPromptJa = pickField(n, ["promptJa", "ja", "japanese"]);
+    } else if (typeof nested === "string" && !i2iPrompt) {
+      i2iPrompt = cleanPrompt(nested);
+    }
+  }
+  // JSON が途中で切れている等でパースできない場合は、キーと値を正規表現で拾う
+  const fromRegex = (keys: string[]): string => {
+    for (const key of keys) {
+      const re = new RegExp('"' + key.replace(/_/g, "[_-]?") + '"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"', "i");
+      const m = text.match(re);
+      if (m) {
+        try {
+          const v = cleanPrompt(JSON.parse('"' + m[1] + '"'));
+          if (v) return v;
+        } catch {
+          const v = cleanPrompt(m[1]);
+          if (v) return v;
+        }
+      }
+    }
+    return "";
+  };
+  if (!i2iPrompt) i2iPrompt = fromRegex(I2I_EN_KEYS);
+  if (!i2iPromptJa) i2iPromptJa = fromRegex(I2I_JA_KEYS);
+  return { i2iPrompt, i2iPromptJa };
+}
+
+function tryParseJsonObject(text: string): Record<string, unknown> | null {
+  const attempt = (candidate: string): Record<string, unknown> | null => {
+    try {
+      const parsed = JSON.parse(candidate) as unknown;
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
+    } catch {
+      return null;
+    }
+  };
+  const direct = attempt(text);
+  if (direct) return direct;
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  if (start >= 0 && end > start) return attempt(text.slice(start, end + 1));
+  return null;
+}
+
+/** モデル出力から英語・日本語プロンプト（＋ i2i 向けプロンプト）を取り出す。JSON → セクション分割 → 全文、の順でフォールバック。 */
+function parseAnalyzeOutput(raw: string): AnalyzeResult {
   const text = stripFences(raw);
+  const obj = tryParseJsonObject(text);
+  const i2i = extractI2iFields(obj, text);
 
   const tryJson = (candidate: string): { prompt: string; promptJa: string } | null => {
     try {
@@ -150,12 +254,28 @@ function parseAnalyzeOutput(raw: string): { prompt: string; promptJa: string } {
   };
 
   const direct = tryJson(text);
-  if (direct) return direct;
+  if (direct) return { ...direct, ...i2i };
   const start = text.indexOf("{");
   const end = text.lastIndexOf("}");
   if (start >= 0 && end > start) {
     const sliced = tryJson(text.slice(start, end + 1));
-    if (sliced) return sliced;
+    if (sliced) return { ...sliced, ...i2i };
+  }
+
+  // JSON が途中で切れた場合: "prompt" / "promptJa" の値だけ正規表現で拾う（i2i の値を通常プロンプトに混ぜない）
+  if (/"(?:i2iPrompt|prompt)"\s*:/i.test(text) && text.includes("{")) {
+    const grab = (key: string): string => {
+      const m = text.match(new RegExp('"' + key + '"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"', "i"));
+      if (!m) return "";
+      try {
+        return cleanPrompt(JSON.parse('"' + m[1] + '"'));
+      } catch {
+        return cleanPrompt(m[1]);
+      }
+    };
+    const prompt = grab("prompt");
+    const promptJa = grab("promptJa");
+    if (prompt || promptJa) return { prompt: prompt || promptJa, promptJa, ...i2i };
   }
 
   // セクション形式（"English:" / "日本語:" など）
@@ -164,12 +284,12 @@ function parseAnalyzeOutput(raw: string): { prompt: string; promptJa: string } {
     const before = text.slice(0, jaMatch.index ?? 0);
     const prompt = cleanPrompt(before.replace(/(?:^|\n)\s*(?:#+\s*|\*\*)?\s*(?:English|英語|prompt)\s*(?:\*\*)?\s*[:：]\s*/i, "\n"));
     const promptJa = cleanPrompt(jaMatch[1]);
-    if (prompt || promptJa) return { prompt: prompt || promptJa, promptJa };
+    if (prompt || promptJa) return { prompt: prompt || promptJa, promptJa, ...i2i };
   }
 
   const whole = cleanPrompt(text);
   const isJapanese = /[\u3040-\u30ff\u4e00-\u9fff]/.test(whole);
-  return isJapanese ? { prompt: whole, promptJa: whole } : { prompt: whole, promptJa: "" };
+  return isJapanese ? { prompt: whole, promptJa: whole, ...i2i } : { prompt: whole, promptJa: "", ...i2i };
 }
 
 function messageContentToText(content: unknown): string {
@@ -205,7 +325,7 @@ async function analyzeWithSiray(
   model: AnalyzeModelConfig,
   mode: AnalyzeMode,
   apiKey: string
-): Promise<{ prompt: string; promptJa: string }> {
+): Promise<AnalyzeResult> {
   const dataUrl = await toAnalysisDataUrl(file);
 
   let response: Response;
@@ -298,13 +418,14 @@ async function analyzeWithVenice(
   model: AnalyzeModelConfig,
   mode: AnalyzeMode,
   apiKey: string
-): Promise<{ prompt: string; promptJa: string }> {
+): Promise<AnalyzeResult> {
   const dataUrl = await toAnalysisDataUrl(file);
 
   const payload: Record<string, unknown> = {
     model: model.modelId,
     temperature: 0.4,
-    max_tokens: 1400,
+    // 通常プロンプト（英/日）＋ i2i 向けプロンプト（英/日）をまとめて返すため余裕を持たせる。
+    max_tokens: 4000,
     // Venice 既定のシステムプロンプトが JSON 出力指示を上書きしないようにする。
     venice_parameters: { include_venice_system_prompt: false, strip_thinking_response: true },
     messages: [
@@ -394,7 +515,7 @@ async function analyzeWithVenice(
   return parsed;
 }
 
-async function analyzeWithMoondream(file: File, falKey: string): Promise<{ prompt: string; promptJa: string }> {
+async function analyzeWithMoondream(file: File, falKey: string): Promise<AnalyzeResult> {
   fal.config({ credentials: falKey });
   const imageUrl = await uploadToFal(file, falKey);
 
@@ -417,7 +538,8 @@ async function analyzeWithMoondream(file: File, falKey: string): Promise<{ promp
 
   const data = result.data as { outputs?: unknown[] };
   const outputs = Array.isArray(data.outputs) ? data.outputs : [];
-  return { prompt: extractText(outputs[0]), promptJa: extractText(outputs[1]) };
+  // Moondream はプレーンなキャプションのみで構造化 JSON を返せないため、i2i 向けプロンプトは空で返す。
+  return { prompt: extractText(outputs[0]), promptJa: extractText(outputs[1]), i2iPrompt: "", i2iPromptJa: "" };
 }
 
 export async function POST(req: NextRequest) {
@@ -470,7 +592,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    let result: { prompt: string; promptJa: string };
+    let result: AnalyzeResult;
     if (model.provider === "siray") {
       const SIRAY_KEY = process.env.SIRAY_API_KEY;
       if (!SIRAY_KEY) {
@@ -516,6 +638,8 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({
       prompt,
       promptJa,
+      i2iPrompt: (result.i2iPrompt ?? "").trim(),
+      i2iPromptJa: (result.i2iPromptJa ?? "").trim(),
       creditsUsed: creditsCost,
       remainingCredits,
       model: model.id,
