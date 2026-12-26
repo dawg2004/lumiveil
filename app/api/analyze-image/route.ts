@@ -63,7 +63,7 @@ function extractText(item: unknown): string {
   return "";
 }
 
-// ---- プロンプト（Siray VLM 用）----
+// ---- プロンプト（Siray / Venice VLM 用）----
 
 const NORMAL_SYSTEM_PROMPT = [
   "You are an expert prompt engineer for AI image generation.",
@@ -286,6 +286,114 @@ async function analyzeWithSiray(
   return parsed;
 }
 
+const VENICE_CHAT_URL = "https://api.venice.ai/api/v1/chat/completions";
+
+/** 推論モデルが本文に <think>…</think> を混ぜてきた場合に取り除く。 */
+function stripThinking(text: string): string {
+  return text.replace(/<think>[\s\S]*?<\/think>/gi, "").replace(/^\s*<think>[\s\S]*$/i, "").trim();
+}
+
+async function analyzeWithVenice(
+  file: File,
+  model: AnalyzeModelConfig,
+  mode: AnalyzeMode,
+  apiKey: string
+): Promise<{ prompt: string; promptJa: string }> {
+  const dataUrl = await toAnalysisDataUrl(file);
+
+  const payload: Record<string, unknown> = {
+    model: model.modelId,
+    temperature: 0.4,
+    max_tokens: 1400,
+    // Venice 既定のシステムプロンプトが JSON 出力指示を上書きしないようにする。
+    venice_parameters: { include_venice_system_prompt: false, strip_thinking_response: true },
+    messages: [
+      { role: "system", content: mode === "spicy" ? SPICY_SYSTEM_PROMPT : NORMAL_SYSTEM_PROMPT },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: USER_TEXT[mode] },
+          { type: "image_url", image_url: { url: dataUrl } },
+        ],
+      },
+    ],
+  };
+  // 推論モデルは既定の推論量が大きい（DeepSeek は high、Qwen は xhigh）ため low に抑えて高速化し、
+  // 隠れた推論で max_tokens を使い切らないようにする。非推論の Venice Uncensored 1.2 には付けない。
+  if (model.modelId === "deepseek-v4-1-flash-uncensored" || model.modelId === "qwen-3-8-27b") {
+    payload.reasoning_effort = "low";
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(VENICE_CHAT_URL, {
+      method: "POST",
+      headers: { Authorization: "Bearer " + apiKey, "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(90_000),
+    });
+  } catch (error) {
+    const name = error instanceof Error ? error.name : "";
+    if (name === "TimeoutError" || name === "AbortError") {
+      throw new AnalyzeError("解析がタイムアウトしました。クレジットは消費されていません。もう一度お試しください。", 504);
+    }
+    throw new AnalyzeError("Venice への接続に失敗しました。クレジットは消費されていません。", 502);
+  }
+
+  const raw = await response.text();
+  if (!response.ok) {
+    console.error("analyze-image venice error:", response.status, raw.slice(0, 300));
+    if (response.status === 400 || response.status === 403 || response.status === 422) {
+      if (/polic|safety|moderation|refus|blocked|prohibit|sensitive/i.test(raw)) {
+        throw new AnalyzeError(refusalMessage(mode), 422);
+      }
+    }
+    if (response.status === 401) {
+      throw new AnalyzeError("Venice の API キーが無効です。VENICE_API_KEY を確認してください。クレジットは消費されていません。", 502);
+    }
+    if (response.status === 402) {
+      throw new AnalyzeError("Venice の残高が不足しています。Venice 側でチャージしてください。クレジットは消費されていません。", 502);
+    }
+    if (response.status === 404) {
+      throw new AnalyzeError(`選択したモデル（${model.label}）は現在利用できません。別のモデルをお試しください。`, 502);
+    }
+    throw new AnalyzeError(`Venice 解析APIエラー（${response.status}）。クレジットは消費されていません。`, 502);
+  }
+
+  let content = "";
+  let finishReason = "";
+  let refusal = "";
+  try {
+    const body = JSON.parse(raw) as {
+      choices?: { finish_reason?: unknown; message?: { content?: unknown; refusal?: unknown } }[];
+      error?: unknown;
+    };
+    const choice = body.choices?.[0];
+    content = stripThinking(messageContentToText(choice?.message?.content));
+    finishReason = typeof choice?.finish_reason === "string" ? choice.finish_reason : "";
+    refusal = typeof choice?.message?.refusal === "string" ? choice.message.refusal : "";
+  } catch {
+    throw new AnalyzeError("Venice 解析APIの応答を読み取れませんでした。クレジットは消費されていません。", 502);
+  }
+
+  if (refusal || finishReason === "content_filter" || !content.trim()) {
+    if (refusal || finishReason === "content_filter" || looksLikeRefusal(content)) {
+      throw new AnalyzeError(refusalMessage(mode), 422);
+    }
+    throw new AnalyzeError("プロンプトの生成に失敗しました。クレジットは消費されていません。", 502);
+  }
+
+  const parsed = parseAnalyzeOutput(content);
+  if (!parsed.prompt) {
+    throw new AnalyzeError("プロンプトの生成に失敗しました。クレジットは消費されていません。", 502);
+  }
+  // JSON ではなく短い拒否文だけが返ってきた場合
+  if (looksLikeRefusal(content) && !content.includes("{")) {
+    throw new AnalyzeError(refusalMessage(mode), 422);
+  }
+  return parsed;
+}
+
 async function analyzeWithMoondream(file: File, falKey: string): Promise<{ prompt: string; promptJa: string }> {
   fal.config({ credentials: falKey });
   const imageUrl = await uploadToFal(file, falKey);
@@ -347,7 +455,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "不明な解析モードです" }, { status: 400 });
     }
     if (mode === "spicy" && model.provider === "fal") {
-      return NextResponse.json({ error: "Spicy 解析は Siray モデル専用です。Grok 4.1 Fast などを選択してください。" }, { status: 400 });
+      return NextResponse.json({ error: "Spicy 解析は Siray / Venice モデル専用です。Grok 4.1 Fast や Venice の無検閲モデルなどを選択してください。" }, { status: 400 });
     }
     if (!isAnalyzeModelAvailable(model, mode)) {
       return NextResponse.json({ error: "このモデルは選択中の解析モードでは使用できません" }, { status: 400 });
@@ -369,6 +477,15 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: "SIRAY_API_KEY is not configured" }, { status: 500 });
       }
       result = await analyzeWithSiray(imageFile, model, mode, SIRAY_KEY);
+    } else if (model.provider === "venice") {
+      const VENICE_KEY = process.env.VENICE_API_KEY;
+      if (!VENICE_KEY) {
+        return NextResponse.json(
+          { error: "VENICE_API_KEY が設定されていません（Vercel の環境変数に追加してください）" },
+          { status: 500 }
+        );
+      }
+      result = await analyzeWithVenice(imageFile, model, mode, VENICE_KEY);
     } else {
       const FAL_KEY = process.env.FAL_API_KEY;
       if (!FAL_KEY) {
