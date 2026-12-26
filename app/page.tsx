@@ -15,6 +15,7 @@ import {
   type VideoPresetSettings,
 } from "@/lib/favorites";
 import VideoPresetPanel from "@/components/VideoPresetPanel";
+import FavoritesBackupButtons from "@/components/FavoritesBackupButtons";
 import { creditsForGeneration, editTabCredits, faceswapCredits, textToImageCredits, videoTabCredits } from "@/lib/pricing";
 import { MODEL_IDS } from "@/lib/generation-cost";
 import {
@@ -2844,6 +2845,7 @@ export default function Home() {
                   onAdd={addFavorite}
                   onRemove={removeFavorite}
                   onMove={moveFavorite}
+                  onImported={loadFavorites}
                   onSelect={p => setAnalyzePromptJa(p)}
                 />
                 {analyzeStatus && (
@@ -4181,6 +4183,7 @@ export default function Home() {
                     onAdd={addFavorite}
                     onRemove={removeFavorite}
                     onMove={moveFavorite}
+                  onImported={loadFavorites}
                     onSelect={p => setEditPrompt(p)}
                   />
                   <BlockedKeywordWarning prompt={editPrompt} keywords={blockedKeywords} />
@@ -4766,6 +4769,7 @@ export default function Home() {
                     onAdd={addFavorite}
                     onRemove={removeFavorite}
                     onMove={moveFavorite}
+                  onImported={loadFavorites}
                     onSelect={p => setVideoPrompt(p)}
                   />
                   <BlockedKeywordWarning prompt={videoPrompt} keywords={blockedKeywords} />
@@ -5372,7 +5376,7 @@ function FavoritePromptText({ text }: { text: string }) {
 }
 
 function FavoritesPanel({
-  currentPrompt, panelId, kind, favorites: allFavorites, openFor, onToggle, onClose, onAdd, onRemove, onMove, onSelect,
+  currentPrompt, panelId, kind, favorites: allFavorites, openFor, onToggle, onClose, onAdd, onRemove, onMove, onSelect, onImported,
 }: {
   currentPrompt: string;
   panelId: string;
@@ -5386,6 +5390,8 @@ function FavoritesPanel({
   onRemove: (id: string) => void | Promise<void>;
   onMove: (id: string, kind: FavoriteKind) => void | Promise<void>;
   onSelect: (p: string) => void;
+  /** JSON 読み込み後に一覧を再取得する */
+  onImported: () => void | Promise<void>;
 }) {
   const isOpen = openFor === panelId;
   const favorites = allFavorites.filter(f => f.kind === kind);
@@ -5393,7 +5399,7 @@ function FavoritesPanel({
   const otherKind: FavoriteKind = kind === "video" ? "image" : "video";
   return (
     <div style={{ marginTop: 6, display: "flex", flexDirection: "column", gap: 6, minWidth: 0, maxWidth: "100%" }}>
-      <div style={{ display: "flex", gap: 6 }}>
+      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
         <button
           type="button"
           onClick={() => void onAdd(currentPrompt, kind)}
@@ -5419,6 +5425,7 @@ function FavoritesPanel({
           </button>
         )}
       </div>
+      <FavoritesBackupButtons onImported={onImported} />
       {isOpen && (
         <div style={{
           maxHeight: 200, overflowY: "auto", overflowX: "hidden", minWidth: 0, maxWidth: "100%", border: "1px solid rgba(155,140,90,0.3)",
