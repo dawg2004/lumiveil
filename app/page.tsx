@@ -38,7 +38,9 @@ import {
   waitForRecoveredHistory,
 } from "@/lib/generation-recovery";
 import { VideoFrameModePanel, type VideoImageMode } from "@/components/VideoFrameModePanel";
-import { MAX_REF_IMAGES, MAX_REF_VIDEOS, MAX_REF_AUDIOS, WAN_MIN_DURATION, WAN_MAX_DURATION, WAN_INPUT_VIDEO_PLUS_OUTPUT_MAX_SEC, REF_DURATION_TOLERANCE_SEC } from "@/lib/video-ref";
+import { CastPhotoPicker } from "@/components/CastPhotoPicker";
+import { prepareImageForUpload } from "@/lib/prepare-upload-image";
+import { MAX_REF_IMAGES, MAX_REF_VIDEOS, MAX_REF_AUDIOS, validateRefFile, WAN_MIN_DURATION, WAN_MAX_DURATION, WAN_INPUT_VIDEO_PLUS_OUTPUT_MAX_SEC, REF_DURATION_TOLERANCE_SEC } from "@/lib/video-ref";
 import { formatVideoHistoryParams, type VideoHistoryParams } from "@/lib/video-history-settings";
 import type { EditAspectRatio } from "@/lib/edit-aspect-ratio";
 import { CopyPromptButton, ExpandableHistoryPrompt, stripHistoryModeLabel } from "@/components/ExpandableHistoryPrompt";
@@ -65,9 +67,23 @@ type RegisteredAvatar = {
   id: string;
   name: string;
   face_image_url: string | null;
+  /** 登録写真（最大10枚）。古いレスポンスでは無いことがある */
+  photo_urls?: string[] | null;
   created_at: string;
   status: string;
 };
+
+/** 登録キャスト1人あたりの写真の上限 */
+const MAX_CAST_PHOTOS = 10;
+
+/** キャストの登録写真一覧（photo_urls が無ければ face_image_url を1枚目として扱う） */
+function castPhotosOf(avatar: RegisteredAvatar): string[] {
+  const list = Array.isArray(avatar.photo_urls) ? avatar.photo_urls.filter(u => typeof u === "string" && u) : [];
+  if (list.length > 0) return list;
+  return avatar.face_image_url ? [avatar.face_image_url] : [];
+}
+
+type CastPickerTarget = "edit" | "video" | "video-end" | "video-ref";
 type GenerationHistoryItem = {
   id: string;
   avatar_id: string | null;
@@ -149,9 +165,24 @@ function isVideoHistoryUrl(url: string) {
   return cleanUrl.endsWith(".mp4") || cleanUrl.endsWith(".webm") || cleanUrl.endsWith(".mov");
 }
 
-async function imageUrlToFile(url: string, name: string) {
-  const response = await fetch(url);
-  if (!response.ok) {
+async function imageUrlToFile(url: string, name: string, authToken?: string | null) {
+  let response: Response | null = null;
+  try {
+    response = await fetch(url);
+  } catch {
+    response = null;
+  }
+  if ((!response || !response.ok) && authToken) {
+    // R2 / Supabase の画像を直接 fetch できない（CORS など）ときは、サーバー経由で取得する
+    try {
+      response = await fetch("/api/avatar/photo-file?url=" + encodeURIComponent(url), {
+        headers: { Authorization: "Bearer " + authToken },
+      });
+    } catch {
+      response = null;
+    }
+  }
+  if (!response || !response.ok) {
     throw new Error("キャスト画像を読み込めませんでした");
   }
 
@@ -262,6 +293,13 @@ export default function Home() {
   const [avatarStatus, setAvatarStatus] = useState("");
   const [avatars, setAvatars] = useState<RegisteredAvatar[]>([]);
   const [avatarListLoading, setAvatarListLoading] = useState(false);
+  // 登録キャストの写真管理（追加・削除）
+  const [castPhotoBusyId, setCastPhotoBusyId] = useState<string | null>(null);
+  const [castPhotoMessages, setCastPhotoMessages] = useState<Record<string, string>>({});
+  const [castPhotoViewer, setCastPhotoViewer] = useState<{ url: string; name: string } | null>(null);
+  // 「画像を選択する」から開く選択シート（端末／登録キャスト）
+  const [castPicker, setCastPicker] = useState<{ target: CastPickerTarget; castId: string | null } | null>(null);
+  const [castPickerBusy, setCastPickerBusy] = useState(false);
 
   const [bgFile, setBgFile] = useState<File | null>(null);
   const [bgSrc, setBgSrc] = useState<string | null>(null);
@@ -996,13 +1034,14 @@ export default function Home() {
   }, [getAuthToken]);
 
   const handleAvatarFiles = useCallback((files: FileList | null) => {
-    const selected = Array.from(files ?? []).filter(file => file.type.startsWith("image/"));
+    const all = Array.from(files ?? []).filter(file => file.type.startsWith("image/"));
+    const selected = all.slice(0, MAX_CAST_PHOTOS);
     setAvatarFiles(selected);
     setAvatarPreviews(current => {
       current.forEach(url => URL.revokeObjectURL(url));
       return selected.map(file => URL.createObjectURL(file));
     });
-    setAvatarStatus("");
+    setAvatarStatus(all.length > MAX_CAST_PHOTOS ? `写真は1人のキャストにつき${MAX_CAST_PHOTOS}枚までです。最初の${MAX_CAST_PHOTOS}枚だけ選びました。` : "");
   }, []);
 
   const submitAvatar = useCallback(async () => {
@@ -1058,6 +1097,101 @@ export default function Home() {
       return [];
     });
   }, []);
+
+  const setCastPhotoMessage = useCallback((avatarId: string, message: string) => {
+    setCastPhotoMessages(current => ({ ...current, [avatarId]: message }));
+  }, []);
+
+  const applyAvatarPhotos = useCallback((avatarId: string, face: string | null, photos: string[]) => {
+    setAvatars(current => current.map(a => (a.id === avatarId ? { ...a, face_image_url: face, photo_urls: photos } : a)));
+  }, []);
+
+  // 登録済みキャストに写真を追加する（無料）
+  const addCastPhotos = useCallback(
+    async (avatar: RegisteredAvatar, files: FileList | null) => {
+      const picked = Array.from(files ?? []).filter(file => file.type.startsWith("image/"));
+      if (picked.length === 0) return;
+      const existing = castPhotosOf(avatar);
+      const room = MAX_CAST_PHOTOS - existing.length;
+      if (room <= 0) {
+        setCastPhotoMessage(avatar.id, `このキャストの写真はすでに${MAX_CAST_PHOTOS}枚登録されています。`);
+        return;
+      }
+      if (picked.length > room) {
+        setCastPhotoMessage(avatar.id, `写真は1人のキャストにつき${MAX_CAST_PHOTOS}枚までです（あと${room}枚追加できます）。`);
+        return;
+      }
+      setCastPhotoBusyId(avatar.id);
+      setCastPhotoMessage(avatar.id, "写真を追加中...");
+      try {
+        const token = await getAuthToken();
+        if (!token) throw new Error("ログインが必要です。");
+        let added = 0;
+        let failed = 0;
+        let lastError = "";
+        // 本文サイズ制限（Vercel は約4.5MB）を避けるため、1枚ずつ圧縮して送る
+        for (const file of picked) {
+          try {
+            const prepared = await prepareImageForUpload(file);
+            const formData = new FormData();
+            formData.append("avatarId", avatar.id);
+            formData.append("photos", prepared.file);
+            const res = await fetch("/api/avatar/photos", {
+              method: "POST",
+              headers: { Authorization: `Bearer ${token}` },
+              body: formData,
+            });
+            const data = await parseJsonResponse(res);
+            if (!res.ok || data.error) throw new Error(data.error ?? "写真の追加に失敗しました");
+            added += Number(data.added ?? 1);
+            failed += Number(data.failed ?? 0);
+            if (data.avatar) applyAvatarPhotos(avatar.id, data.avatar.face_image_url ?? null, data.avatar.photo_urls ?? []);
+          } catch (error) {
+            failed += 1;
+            lastError = error instanceof Error ? error.message : "写真の追加に失敗しました";
+          }
+        }
+        if (added > 0 && failed === 0) {
+          setCastPhotoMessage(avatar.id, `${added}枚追加しました。`);
+        } else if (added > 0) {
+          setCastPhotoMessage(avatar.id, `${added}枚追加しました（${failed}枚は失敗）。${lastError}`);
+        } else {
+          setCastPhotoMessage(avatar.id, lastError || "写真の追加に失敗しました");
+        }
+      } finally {
+        setCastPhotoBusyId(null);
+      }
+    },
+    [applyAvatarPhotos, getAuthToken, setCastPhotoMessage]
+  );
+
+  // 登録済みキャストの写真を1枚削除する
+  const deleteCastPhoto = useCallback(
+    async (avatar: RegisteredAvatar, url: string) => {
+      if (castPhotoBusyId) return;
+      if (!window.confirm(`「${avatar.name}」のこの写真を削除しますか？`)) return;
+      setCastPhotoBusyId(avatar.id);
+      setCastPhotoMessage(avatar.id, "写真を削除中...");
+      try {
+        const token = await getAuthToken();
+        if (!token) throw new Error("ログインが必要です。");
+        const res = await fetch("/api/avatar/photos", {
+          method: "DELETE",
+          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ avatarId: avatar.id, url }),
+        });
+        const data = await parseJsonResponse(res);
+        if (!res.ok || data.error) throw new Error(data.error ?? "写真の削除に失敗しました");
+        if (data.avatar) applyAvatarPhotos(avatar.id, data.avatar.face_image_url ?? null, data.avatar.photo_urls ?? []);
+        setCastPhotoMessage(avatar.id, "写真を削除しました。");
+      } catch (error) {
+        setCastPhotoMessage(avatar.id, error instanceof Error ? error.message : "写真の削除に失敗しました");
+      } finally {
+        setCastPhotoBusyId(null);
+      }
+    },
+    [applyAvatarPhotos, castPhotoBusyId, getAuthToken, setCastPhotoMessage]
+  );
 
   const handleVideoUpload = useCallback((file: File) => {
     setVideoFile(file);
@@ -1274,6 +1408,76 @@ export default function Home() {
     setEditLightbox(null);
     setEditStatus("");
   }, []);
+
+  // 選択シートの「端末から選択」：対象の hidden input を同じタップ操作の中で開く
+  const openDevicePickerFor = useCallback((target: CastPickerTarget) => {
+    const id =
+      target === "edit" ? "edit-source-file" :
+      target === "video" ? "video-source-file" :
+      target === "video-end" ? "video-end-file" :
+      "video-ref-image-file";
+    const input = document.getElementById(id) as HTMLInputElement | null;
+    setCastPicker(null);
+    input?.click();
+  }, []);
+
+  // 選択シートで登録キャストの写真を選んだとき：File に変換して、端末から選んだときと同じ処理に渡す
+  const applyCastPickerPhotos = useCallback(
+    async (items: { url: string; castName: string }[]) => {
+      if (!castPicker || items.length === 0) return;
+      const target = castPicker.target;
+      setCastPickerBusy(true);
+      try {
+        const token = await getAuthToken();
+        const files: File[] = [];
+        for (const item of items) {
+          files.push(await imageUrlToFile(item.url, item.castName, token));
+        }
+        const label = items.length === 1 ? items[0].castName + " の写真" : "登録キャストの写真" + items.length + "枚";
+        if (target === "edit") {
+          handleEditUpload(files[0]);
+          setEditStatus(label + "を元画像に設定しました。");
+        } else if (target === "video") {
+          handleVideoUpload(files[0]);
+          setVideoStatus(label + "を元画像に設定しました。");
+        } else if (target === "video-end") {
+          const err = validateRefFile("image", files[0]);
+          if (err) {
+            setVideoFrameMessage(err);
+          } else {
+            setVideoFrameMessage("");
+            setVideoEndImage(files[0]);
+          }
+        } else if (target === "video-ref") {
+          const maxExtra = MAX_REF_IMAGES - 1;
+          const errors: string[] = [];
+          const accepted: File[] = [];
+          for (const f of files) {
+            const err = validateRefFile("image", f);
+            if (err) errors.push(err);
+            else accepted.push(f);
+          }
+          const room = maxExtra - videoExtraImages.length;
+          if (accepted.length > room) {
+            errors.push("参照画像は元画像を含めて最大" + MAX_REF_IMAGES + "枚です。" + Math.max(0, room) + "枚だけ追加しました。");
+          }
+          if (accepted.length > 0 && room > 0) setVideoExtraImages([...videoExtraImages, ...accepted.slice(0, room)]);
+          setVideoRefMessage(errors.join("\n"));
+        }
+        setCastPicker(null);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "キャスト画像を読み込めませんでした。";
+        if (target === "edit") setEditStatus(message);
+        else if (target === "video-end") setVideoFrameMessage(message);
+        else if (target === "video-ref") setVideoRefMessage(message);
+        else setVideoStatus(message);
+        setCastPicker(null);
+      } finally {
+        setCastPickerBusy(false);
+      }
+    },
+    [castPicker, getAuthToken, handleEditUpload, handleVideoUpload, videoExtraImages]
+  );
 
   const submitEdit = useCallback(async () => {
     if (!editFile) return;
@@ -2015,7 +2219,7 @@ export default function Home() {
   }, [videoStitchPart1, videoStitchPart2, videoRequestId, videoRequestId2, videoStitchStatus, loadHistory]);
 
   useEffect(() => {
-    if (tab === "avatar" || tab === "mosaic" || tab === "video") {
+    if (tab === "avatar" || tab === "mosaic" || tab === "video" || tab === "edit") {
       void loadAvatars();
     }
   }, [loadAvatars, tab]);
@@ -3530,7 +3734,7 @@ export default function Home() {
                       />
                     </label>
                     <div style={{ marginTop: 8, fontSize: 11, color: "#6a6258" }}>
-                      正面が分かる写真を1枚以上アップロードしてください。登録には50クレジット使用します。キャスト履歴は最大{MAX_AVATARS}人まで残せます。
+                      正面が分かる写真を1枚以上（最大{MAX_CAST_PHOTOS}枚）アップロードしてください{avatarFiles.length > 0 ? "（" + avatarFiles.length + " / " + MAX_CAST_PHOTOS + "枚）" : ""}。登録には50クレジット使用します。登録後もキャスト一覧から写真を追加できます（追加は無料）。キャスト履歴は最大{MAX_AVATARS}人まで残せます。
                     </div>
                   </div>
 
@@ -3612,21 +3816,95 @@ export default function Home() {
                   <div style={{ fontSize: 13, color: "#5f5648" }}>読み込み中...</div>
                 ) : avatars.length > 0 ? (
                   <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(150px, 1fr))", gap: 12 }}>
-                    {avatars.map(avatar => (
+                    {avatars.map(avatar => {
+                      const photos = castPhotosOf(avatar);
+                      const busy = castPhotoBusyId === avatar.id;
+                      const msg = castPhotoMessages[avatar.id] ?? "";
+                      const msgError = /失敗|できません|まで|必要|ログイン|見つかりません|エラー/.test(msg);
+                      return (
                       <div key={avatar.id} style={{ borderRadius: 10, overflow: "hidden", background: "rgba(0,0,0,0.06)", border: "1px solid #a89e8e" }}>
-                        <div style={{ aspectRatio: "1 / 1", background: "#111" }}>
-                          {avatar.face_image_url ? (
-                            <img src={avatar.face_image_url} alt={avatar.name} style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }} />
+                        <button
+                          type="button"
+                          onClick={() => photos[0] && setCastPhotoViewer({ url: photos[0], name: avatar.name })}
+                          aria-label={avatar.name + " のメイン写真を拡大"}
+                          style={{ display: "block", width: "100%", padding: 0, border: "none", aspectRatio: "1 / 1", background: "#111", cursor: photos[0] ? "zoom-in" : "default", position: "relative" }}
+                        >
+                          {photos[0] ? (
+                            <img src={photos[0]} alt={avatar.name} style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }} />
                           ) : null}
-                        </div>
+                        </button>
                         <div style={{ padding: 10 }}>
-                          <div style={{ fontSize: 13, fontWeight: 650, color: "#111", marginBottom: 4 }}>{avatar.name}</div>
-                          <div style={{ fontSize: 10, color: "#6a6258" }}>
+                          <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 6, marginBottom: 4 }}>
+                            <div style={{ fontSize: 13, fontWeight: 650, color: "#111", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{avatar.name}</div>
+                            <div style={{ fontSize: 11, fontWeight: 650, color: photos.length >= MAX_CAST_PHOTOS ? "#b84242" : "#4a5a40", whiteSpace: "nowrap" }}>
+                              {photos.length} / {MAX_CAST_PHOTOS}枚
+                            </div>
+                          </div>
+                          <div style={{ fontSize: 10, color: "#6a6258", marginBottom: 8 }}>
                             {avatar.status} / {new Date(avatar.created_at).toLocaleDateString("ja-JP")}
                           </div>
+
+                          {photos.length > 0 && (
+                            <div style={{ display: "grid", gridTemplateColumns: "repeat(5, minmax(0, 1fr))", gap: 4, marginBottom: 8 }}>
+                              {photos.map((url, i) => (
+                                <div key={url} style={{ position: "relative", aspectRatio: "1 / 1", borderRadius: 6, overflow: "hidden", background: "#111", border: i === 0 ? "2px solid #b84242" : "1px solid rgba(0,0,0,0.2)" }}>
+                                  <button
+                                    type="button"
+                                    onClick={() => setCastPhotoViewer({ url, name: avatar.name + " " + (i + 1) })}
+                                    aria-label={avatar.name + " の写真 " + (i + 1) + " を拡大"}
+                                    style={{ display: "block", width: "100%", height: "100%", padding: 0, border: "none", background: "transparent", cursor: "zoom-in" }}
+                                  >
+                                    <img src={url} alt={avatar.name + " " + (i + 1)} loading="lazy" style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    aria-label="この写真を削除"
+                                    title="この写真を削除"
+                                    disabled={busy}
+                                    onClick={() => void deleteCastPhoto(avatar, url)}
+                                    style={{ position: "absolute", top: 1, right: 1, width: 18, height: 18, borderRadius: 9, border: "none", background: "rgba(0,0,0,0.7)", color: "#fff", fontSize: 11, lineHeight: "18px", padding: 0, cursor: busy ? "not-allowed" : "pointer" }}
+                                  >
+                                    ×
+                                  </button>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+
+                          <label
+                            style={{
+                              ...smallButtonStyle,
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "center",
+                              width: "100%",
+                              boxSizing: "border-box",
+                              fontSize: 11,
+                              opacity: busy || photos.length >= MAX_CAST_PHOTOS ? 0.5 : 1,
+                              cursor: busy || photos.length >= MAX_CAST_PHOTOS ? "not-allowed" : "pointer",
+                              pointerEvents: busy || photos.length >= MAX_CAST_PHOTOS ? "none" : "auto",
+                            }}
+                          >
+                            {busy ? "処理中..." : photos.length >= MAX_CAST_PHOTOS ? "写真は上限の" + MAX_CAST_PHOTOS + "枚です" : "＋ 写真を追加（無料・あと" + (MAX_CAST_PHOTOS - photos.length) + "枚）"}
+                            <input
+                              type="file"
+                              accept="image/*"
+                              multiple
+                              disabled={busy || photos.length >= MAX_CAST_PHOTOS}
+                              style={{ display: "none" }}
+                              onChange={event => {
+                                void addCastPhotos(avatar, event.target.files);
+                                event.target.value = "";
+                              }}
+                            />
+                          </label>
+                          {msg ? (
+                            <div style={{ marginTop: 6, fontSize: 11, lineHeight: 1.5, color: msgError ? "#b84242" : "#4a7c50" }}>{msg}</div>
+                          ) : null}
                         </div>
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 ) : (
                   <div
@@ -3943,9 +4221,11 @@ export default function Home() {
             <div className="layout-grid" style={{ display: "grid", gridTemplateColumns: "minmax(0, 1.15fr) minmax(0, 0.85fr)", gap: 20 }}>
               <DropZone onFile={file => handleEditUpload(file)} style={panelStyle}>
                 <div style={sectionLabelStyle}>元画像</div>
-                <label style={uploadButtonStyle}>
-                  画像を選択する
-                  <input
+                <button type="button" style={{ ...uploadButtonStyle, fontFamily: "inherit" }} onClick={() => setCastPicker({ target: "edit", castId: null })}>
+                  画像を選択する（端末 / 登録キャスト）
+                </button>
+                <input
+                    id="edit-source-file"
                     type="file"
                     accept="image/*"
                     style={{ display: "none" }}
@@ -3956,7 +4236,6 @@ export default function Home() {
                       }
                     }}
                   />
-                </label>
 
                 {editSrc ? (
                   <div style={{ marginTop: 14, borderRadius: 10, overflow: "hidden", background: "#000", border: "1px solid rgba(255,255,255,0.08)", position: "relative" }}>
@@ -4530,15 +4809,19 @@ export default function Home() {
             <div className="layout-grid" style={{ display: "grid", gridTemplateColumns: "minmax(0, 1.15fr) minmax(0, 0.85fr)", gap: 20 }}>
               <DropZone onFile={file => handleVideoUpload(file)} style={panelStyle}>
                 <div style={sectionLabelStyle}>元画像</div>
-                <label style={uploadButtonStyle}>
-                  画像を選択する
-                  <input
-                    type="file"
-                    accept="image/*"
-                    style={{ display: "none" }}
-                    onChange={e => e.target.files?.[0] && handleVideoUpload(e.target.files[0])}
-                  />
-                </label>
+                <button type="button" style={{ ...uploadButtonStyle, fontFamily: "inherit" }} onClick={() => setCastPicker({ target: "video", castId: null })}>
+                  画像を選択する（端末 / 登録キャスト）
+                </button>
+                <input
+                  id="video-source-file"
+                  type="file"
+                  accept="image/*"
+                  style={{ display: "none" }}
+                  onChange={e => {
+                    if (e.target.files?.[0]) handleVideoUpload(e.target.files[0]);
+                    e.target.value = "";
+                  }}
+                />
 
                 {avatars.length > 0 ? (
                   <div style={{ marginTop: 14 }}>
@@ -4547,7 +4830,7 @@ export default function Home() {
                       {avatars.map(avatar => (
                         <button
                           key={`video-${avatar.id}`}
-                          onClick={() => void useAvatarForVideo(avatar)}
+                          onClick={() => setCastPicker({ target: "video", castId: avatar.id })}
                           disabled={!avatar.face_image_url || videoLoading}
                           style={{
                             padding: 0,
@@ -4597,6 +4880,7 @@ export default function Home() {
                     message={videoFrameMessage}
                     onMessage={setVideoFrameMessage}
                     disabled={videoLoading}
+                    onRequestEndImage={() => setCastPicker({ target: "video-end", castId: null })}
                   />
                 )}
 
@@ -4613,6 +4897,7 @@ export default function Home() {
                     refAudios={videoRefAudios}
                     onRefAudiosChange={setVideoRefAudios}
                     onPromoteImage={promoteVideoExtraImage}
+                    onRequestAddImages={() => setCastPicker({ target: "video-ref", castId: null })}
                   />
                 )}
 
@@ -5169,6 +5454,37 @@ export default function Home() {
           </button>
         ))}
       </nav>
+
+      <CastPhotoPicker
+        open={castPicker !== null}
+        title={
+          castPicker?.target === "edit" ? "元画像を選ぶ（画像編集）" :
+          castPicker?.target === "video-end" ? "エンド画像を選ぶ" :
+          castPicker?.target === "video-ref" ? "参照画像を追加" :
+          "元画像を選ぶ（動画生成）"
+        }
+        casts={avatars.map(a => ({ id: a.id, name: a.name, photos: castPhotosOf(a) }))}
+        multiple={castPicker?.target === "video-ref"}
+        maxPick={castPicker?.target === "video-ref" ? Math.max(1, MAX_REF_IMAGES - 1 - videoExtraImages.length) : 1}
+        initialCastId={castPicker?.castId ?? null}
+        busy={castPickerBusy}
+        onPickDevice={() => castPicker && openDevicePickerFor(castPicker.target)}
+        onPickCastPhotos={items => void applyCastPickerPhotos(items)}
+        onClose={() => { if (!castPickerBusy) setCastPicker(null); }}
+      />
+
+      {castPhotoViewer && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="写真の拡大表示"
+          onClick={() => setCastPhotoViewer(null)}
+          style={{ position: "fixed", inset: 0, zIndex: 1100, background: "rgba(0,0,0,0.85)", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", padding: 16 }}
+        >
+          <img src={castPhotoViewer.url} alt={castPhotoViewer.name} style={{ maxWidth: "100%", maxHeight: "82vh", objectFit: "contain", borderRadius: 8 }} />
+          <div style={{ marginTop: 10, color: "#fff", fontSize: 13 }}>{castPhotoViewer.name}（タップで閉じる）</div>
+        </div>
+      )}
     </div>
   );
 }

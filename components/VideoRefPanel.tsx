@@ -100,6 +100,8 @@ type Props = {
   onRefAudiosChange: (items: RefAudioItem[]) => void;
   /** 追加画像 i 番目をメイン（1 枚目）にする */
   onPromoteImage: (index: number) => void;
+  /** 指定すると「参照画像を追加」で端末のファイル選択ではなく、この選択シート（端末／登録キャスト）を開く */
+  onRequestAddImages?: () => void;
 };
 
 const thumbBox: CSSProperties = {
@@ -146,7 +148,7 @@ const addBtn: CSSProperties = {
 export function VideoRefPanel({
   mainImage, extraImages, refVideos, disabled, message, onMessage,
   onExtraImagesChange, onRefVideosChange, onPromoteImage,
-  refAudios, onRefAudiosChange,
+  refAudios, onRefAudiosChange, onRequestAddImages,
 }: Props) {
   const imageInput = useRef<HTMLInputElement>(null);
   const videoInput = useRef<HTMLInputElement>(null);
@@ -311,6 +313,7 @@ export function VideoRefPanel({
       <input
         ref={imageInput}
         type="file"
+        id="video-ref-image-file"
         accept="image/jpeg,image/png,image/webp"
         multiple
         style={{ display: "none" }}
@@ -319,7 +322,7 @@ export function VideoRefPanel({
       <button
         type="button"
         disabled={disabled || extraImages.length >= maxExtra}
-        onClick={() => imageInput.current?.click()}
+        onClick={() => (onRequestAddImages ? onRequestAddImages() : imageInput.current?.click())}
         style={{ ...addBtn, opacity: disabled || extraImages.length >= maxExtra ? 0.5 : 1 }}
       >
         ＋ 参照画像を追加（あと{Math.max(0, maxExtra - extraImages.length)}枚）
