@@ -80,6 +80,21 @@ const VENICE_MULTI_EDIT_URL = "https://api.venice.ai/api/v1/image/multi-edit";
 const VENICE_QWEN_EDIT_MODEL = "qwen-edit-uncensored";
 // qwen-edit-uncensored のプロンプト上限（GET /models?type=inpaint の promptCharacterLimit）
 const VENICE_QWEN_EDIT_PROMPT_LIMIT = 1500;
+// 顔ハメの追加プロンプト（任意）を付けるときにクライアントが使う区切り。
+const HEADSWAP_CUSTOM_PROMPT_MARKER = "Additional user instructions";
+
+// Venice のプロンプト上限に収める。顔ハメで追加指示が末尾に付いている場合は、
+// 末尾を切り捨てると追加指示が消えてしまうので、前半（標準の頭部合成プロンプト側）を縮めて追加指示を残す。
+function fitVenicePrompt(prompt: string, mode: "headswap" | "edit"): string {
+  if (prompt.length <= VENICE_QWEN_EDIT_PROMPT_LIMIT) return prompt;
+  const markerIndex = mode === "headswap" ? prompt.lastIndexOf(HEADSWAP_CUSTOM_PROMPT_MARKER) : -1;
+  if (markerIndex < 0) return prompt.slice(0, VENICE_QWEN_EDIT_PROMPT_LIMIT);
+  // 区切りの直前の空行から後ろを追加指示として扱う
+  const suffixStart = prompt.lastIndexOf("\n\n", markerIndex);
+  const suffix = prompt.slice(suffixStart >= 0 ? suffixStart : markerIndex);
+  if (suffix.length >= VENICE_QWEN_EDIT_PROMPT_LIMIT) return suffix.slice(0, VENICE_QWEN_EDIT_PROMPT_LIMIT);
+  return prompt.slice(0, VENICE_QWEN_EDIT_PROMPT_LIMIT - suffix.length).trimEnd() + suffix;
+}
 const VENICE_EDIT_TIMEOUT_MS = 180_000;
 const SIRAY_POLL_TIMEOUT_MS = 180_000;
 // 画像編集タブで 1 回の実行で出せる最大枚数
@@ -438,11 +453,13 @@ async function runVeniceMultiEdit(
   apiKey: string,
   imageUrls: string[],
   prompt: string,
-  aspectRatio: EditAspectRatio
+  aspectRatio: EditAspectRatio,
+  mode: "headswap" | "edit" = "edit"
 ): Promise<{ url: string; revisedPrompt: string }> {
+  const venicePrompt = fitVenicePrompt(prompt, mode);
   const body: Record<string, unknown> = {
     modelId: VENICE_QWEN_EDIT_MODEL,
-    prompt: prompt.slice(0, VENICE_QWEN_EDIT_PROMPT_LIMIT),
+    prompt: venicePrompt,
     images: imageUrls,
     output_format: "jpeg",
     // 成人向け表現をぼかさない（キー側の safeMode 設定に左右されないように明示する）
@@ -794,7 +811,7 @@ export async function POST(req: NextRequest) {
       // 入力画像は R2 に保存した URL を渡す（Siray と同じ）
       const imageUrls = await uploadFilesForSiray(inputFiles);
       outputs = await runParallel(outputCount, () =>
-        runVeniceMultiEdit(VENICE_KEY, imageUrls, fullPrompt, aspectRatio)
+        runVeniceMultiEdit(VENICE_KEY, imageUrls, fullPrompt, aspectRatio, mode)
       );
     } else if (provider === "grok") {
       // Grok Imagine 2.0: Siray 経由（API キーは環境変数から取得する。コードに直書きしない）

@@ -71,6 +71,16 @@ const ASYNC_VIDEO_VARIANTS: Partial<Record<VideoModel, { variant: string; label:
 
 const HEAD_SWAP_PROMPT =
   "Composite these two photos into a single photorealistic image. Keep the body, pose, clothing, and background from the FIRST image exactly as they are. Replace everything from the neck up — head, hairstyle, hair color, and facial features — with the head from the SECOND image. Match the skin tone, lighting direction, color grading, and camera angle so the new head attaches naturally and seamlessly to the first image's neck and body. Do not change the body, clothing, pose, or background from the first image, and do not include anything from the second image other than the head and hairstyle.";
+// 顔ハメの追加プロンプト（任意）の上限。標準の頭部合成プロンプト（約 800 文字）と合わせても
+// Venice Qwen Edit のプロンプト上限 1500 文字に収まるようにする。
+const FACESWAP_CUSTOM_PROMPT_MAX = 600;
+const FACESWAP_CUSTOM_PROMPT_PREFIX =
+  "\n\nAdditional user instructions (keep the swapped identity and natural blending): ";
+// 標準の頭部合成プロンプトに追加指示を付ける（空欄なら標準のまま）
+function buildHeadSwapPrompt(customPrompt: string) {
+  const custom = customPrompt.trim().slice(0, FACESWAP_CUSTOM_PROMPT_MAX);
+  return custom ? HEAD_SWAP_PROMPT + FACESWAP_CUSTOM_PROMPT_PREFIX + custom : HEAD_SWAP_PROMPT;
+}
 
 type EditResolution = "1k" | "2k";
 // 顔ハメタブのモデル（fal のモデルは使わない。すべて Siray / Venice）
@@ -393,6 +403,8 @@ export default function Home() {
   const [faceswapAiModel, setFaceswapAiModel] = useState<FaceswapModel>("seedream55");
   // 顔ハメの出力解像度（Seedream 5.5 Spicy / Qwen Image 3 系 / Grok で選択可。Venice は解像度指定なし）
   const [faceswapResolution, setFaceswapResolution] = useState<EditResolution>("1k");
+  // 顔ハメの追加プロンプト（任意）。空欄なら標準の頭部合成のみ。
+  const [faceswapCustomPrompt, setFaceswapCustomPrompt] = useState("");
   // analyze
   const [analyzeFile, setAnalyzeFile] = useState<File | null>(null);
   const [analyzeSrc, setAnalyzeSrc] = useState<string | null>(null);
@@ -1710,13 +1722,14 @@ export default function Home() {
     setFaceswapLoading(true);
     setFaceswapStatus((FACESWAP_MODELS.find(m => m.id === faceswapAiModel)?.label ?? "AI") + " で頭部を合成中...");
     setFaceswapResult(null);
+    const headSwapPrompt = buildHeadSwapPrompt(faceswapCustomPrompt);
     const watch = await beginHistoryWatch();
     try {
       const token = await getAuthToken();
       const formData = new FormData();
       formData.append("file", targetFile);
       formData.append("file2", faceFile);
-      formData.append("prompt", HEAD_SWAP_PROMPT);
+      formData.append("prompt", headSwapPrompt);
       formData.append("resolution", faceswapAiModel === "venice_qwen_edit" ? "1k" : faceswapResolution);
       formData.append("provider", faceswapAiModel);
       formData.append("mode", "headswap");
@@ -1730,14 +1743,14 @@ export default function Home() {
       if (data.credits != null) setCredits(data.credits);
       void loadHistory();
     } catch (error) {
-      const recovered = await recoverFaceswap(error, watch, "画像編集: " + HEAD_SWAP_PROMPT);
+      const recovered = await recoverFaceswap(error, watch, "画像編集: " + headSwapPrompt);
       if (!recovered) {
         setFaceswapStatus(isNetworkError(error) ? RECOVERY_MISSING_MESSAGE : error instanceof Error ? error.message : "エラーが発生しました");
       }
     } finally {
       setFaceswapLoading(false);
     }
-  }, [beginHistoryWatch, faceFile, targetFile, faceswapAiModel, faceswapResolution, getAuthToken, loadHistory, recoverFaceswap]);
+  }, [beginHistoryWatch, faceFile, targetFile, faceswapAiModel, faceswapResolution, faceswapCustomPrompt, getAuthToken, loadHistory, recoverFaceswap]);
 
   const resetFaceswap = useCallback(() => {
     setFaceFile(null);
@@ -5214,6 +5227,46 @@ export default function Home() {
                       </div>
                     </div>
                   )}
+
+                  <div style={{ marginTop: 14 }}>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 8 }}>
+                      <div style={sectionLabelStyle}>追加プロンプト（任意）</div>
+                      {faceswapCustomPrompt && (
+                        <button
+                          type="button"
+                          onClick={() => setFaceswapCustomPrompt("")}
+                          disabled={faceswapLoading}
+                          style={{ ...smallButtonStyle, padding: "3px 8px", fontSize: 10 }}
+                        >
+                          クリア
+                        </button>
+                      )}
+                    </div>
+                    <textarea
+                      value={faceswapCustomPrompt}
+                      onChange={event => setFaceswapCustomPrompt(event.target.value)}
+                      disabled={faceswapLoading}
+                      maxLength={FACESWAP_CUSTOM_PROMPT_MAX}
+                      rows={3}
+                      placeholder="例: 笑顔にして、髪型は体画像のまま、目線をカメラに向けて、明るめの照明で（空欄なら標準の頭部合成のみ）"
+                      style={{
+                        width: "100%",
+                        padding: "10px 12px",
+                        borderRadius: 8,
+                        background: "rgba(0,0,0,0.08)",
+                        border: "1px solid #a89e8e",
+                        color: "#111",
+                        fontSize: 12,
+                        fontFamily: "inherit",
+                        resize: "vertical",
+                        boxSizing: "border-box",
+                      }}
+                    />
+                    <div style={{ marginTop: 6, fontSize: 11, color: "#6a6258", lineHeight: 1.6, display: "flex", justifyContent: "space-between", gap: 8 }}>
+                      <span>空欄のままなら標準の頭部合成のみ実行します（日本語・英語どちらもOK／追加クレジットなし）。</span>
+                      <span style={{ flexShrink: 0 }}>{faceswapCustomPrompt.length}/{FACESWAP_CUSTOM_PROMPT_MAX}</span>
+                    </div>
+                  </div>
 
                   <div style={{ marginTop: 12, fontSize: 11, color: "#6a6258", lineHeight: 1.7 }}>
                     料金目安: {faceswapModelCredits(faceswapAiModel, faceswapAiModel === "venice_qwen_edit" ? "1k" : faceswapResolution, 2)}クレジット（失敗した場合は消費されません）
