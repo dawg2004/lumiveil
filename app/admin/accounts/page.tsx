@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { GATED_TABS, type GatedTab } from "@/lib/access-control";
+import { AdminR2UsageAlert, AdminR2UsageCard, useAdminR2Usage } from "@/components/AdminR2Usage";
 
 const TAB_LABELS: Record<GatedTab, string> = {
   generate: "背景生成",
@@ -75,6 +76,7 @@ export default function AdminAccountsPage() {
   const [apiBalances, setApiBalances] = useState<ApiBalance[]>([]);
   const [apiBalancesLoading, setApiBalancesLoading] = useState(true);
   const [apiBalancesError, setApiBalancesError] = useState("");
+  const r2Usage = useAdminR2Usage();
 
   const [keywords, setKeywords] = useState<BlockedKeyword[]>([]);
   const [keywordsLoading, setKeywordsLoading] = useState(false);
@@ -351,6 +353,7 @@ export default function AdminAccountsPage() {
               onClick={() => {
                 void loadAccounts();
                 void loadApiBalances();
+                void r2Usage.reload();
               }}
               disabled={loading}
               style={smallButtonStyle}
@@ -366,6 +369,8 @@ export default function AdminAccountsPage() {
             </button>
           </div>
         </header>
+
+        <AdminR2UsageAlert state={r2Usage} />
 
         <section style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 12 }}>
           <div style={panelStyle}>
@@ -403,6 +408,8 @@ export default function AdminAccountsPage() {
             );
           })}
         </section>
+
+        <AdminR2UsageCard state={r2Usage} />
 
         {confirmStatus ? (
           <div style={{ ...panelStyle, background: confirmStatus.includes("失敗") ? "#3a1a1a" : "#0d2e1e", color: confirmStatus.includes("失敗") ? "#e07070" : "#6ee7a0", border: "1px solid", borderColor: confirmStatus.includes("失敗") ? "#7a2a2a" : "#2a7a4a" }}>
