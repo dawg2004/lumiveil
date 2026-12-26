@@ -17,6 +17,16 @@ import {
 import VideoPresetPanel from "@/components/VideoPresetPanel";
 import FavoritesBackupButtons from "@/components/FavoritesBackupButtons";
 import { creditsForGeneration, editTabCredits, faceswapCredits, textToImageCredits, videoTabCredits } from "@/lib/pricing";
+import {
+  ANALYZE_MODELS,
+  ANALYZE_MODES,
+  DEFAULT_ANALYZE_MODEL_ID,
+  SPICY_DEFAULT_ANALYZE_MODEL_ID,
+  analyzeCreditsLabel,
+  getAnalyzeModel,
+  isAnalyzeModelAvailable,
+  type AnalyzeMode,
+} from "@/lib/analyze-models";
 import { MODEL_IDS } from "@/lib/generation-cost";
 import {
   BACKGROUND_COMPOSITE_PROMPT,
@@ -348,6 +358,8 @@ export default function Home() {
   const [analyzeGenLoading, setAnalyzeGenLoading] = useState(false);
   const [analyzeResult, setAnalyzeResult] = useState<string | null>(null);
   const [analyzeStatus, setAnalyzeStatus] = useState("");
+  const [analyzeMode, setAnalyzeMode] = useState<AnalyzeMode>("normal");
+  const [analyzeModelId, setAnalyzeModelId] = useState<string>(DEFAULT_ANALYZE_MODEL_ID);
 
   const [videoFile, setVideoFile] = useState<File | null>(null);
   const [videoSrc, setVideoSrc] = useState<string | null>(null);
@@ -1688,6 +1700,8 @@ export default function Home() {
       const token = await getAuthToken();
       const formData = new FormData();
       formData.append("image_file", analyzeFile);
+      formData.append("model", analyzeModelId);
+      formData.append("mode", analyzeMode);
       const headers: Record<string, string> = {};
       if (token) headers["Authorization"] = `Bearer ${token}`;
       const res = await fetch("/api/analyze-image", { method: "POST", headers, body: formData });
@@ -1695,13 +1709,23 @@ export default function Home() {
       if (!res.ok || data.error) throw new Error(data.error ?? "解析に失敗しました");
       setAnalyzePrompt(data.prompt);
       setAnalyzePromptJa(data.promptJa ?? "");
-      setAnalyzeStatus("プロンプト生成完了！内容を確認・編集して「画像生成」を押してください。");
+      if (typeof data.remainingCredits === "number") {
+        setCredits(data.remainingCredits);
+      } else if (Number(data.creditsUsed ?? 0) > 0) {
+        void loadCredits();
+      }
+      const used = Number(data.creditsUsed ?? 0);
+      setAnalyzeStatus(
+        used > 0
+          ? `プロンプト生成完了！（${used}クレジット消費）内容を確認・編集して「画像生成」を押してください。`
+          : "プロンプト生成完了！内容を確認・編集して「画像生成」を押してください。"
+      );
     } catch (error) {
       setAnalyzeStatus(error instanceof Error ? error.message : "エラーが発生しました");
     } finally {
       setAnalyzeLoading(false);
     }
-  }, [analyzeFile, getAuthToken]);
+  }, [analyzeFile, analyzeModelId, analyzeMode, getAuthToken, loadCredits]);
 
   const submitTextToImage = useCallback(async () => {
     const effectivePrompt = analyzePromptJa.trim() || analyzePrompt.trim();
@@ -2965,12 +2989,80 @@ export default function Home() {
                     <img src={analyzeSrc} alt="解析画像" style={{ width: "100%", maxHeight: 320, objectFit: "contain", display: "block" }} />
                   </div>
                 )}
+                {/* 解析モード */}
+                <div style={{ marginTop: 14 }}>
+                  <div style={sectionLabelStyle}>解析モード</div>
+                  <div style={{ ...buttonRowStyle, flexWrap: "nowrap" }}>
+                    {ANALYZE_MODES.map(mode => (
+                      <button
+                        key={mode.id}
+                        type="button"
+                        onClick={() => {
+                          setAnalyzeMode(mode.id);
+                          const current = getAnalyzeModel(analyzeModelId);
+                          if (mode.id === "spicy" && (!current || !isAnalyzeModelAvailable(current, "spicy"))) {
+                            setAnalyzeModelId(SPICY_DEFAULT_ANALYZE_MODEL_ID);
+                          }
+                        }}
+                        style={{ ...choiceButtonStyle(analyzeMode === mode.id), minWidth: 0 }}
+                      >
+                        {mode.label}
+                      </button>
+                    ))}
+                  </div>
+                  {analyzeMode === "spicy" && (
+                    <div style={{ fontSize: 11, color: "#5a5248", marginTop: 6, lineHeight: 1.5 }}>
+                      ランジェリー・衣装・ボディライン・表情・肌の質感・ライティングまで忠実にプロンプト化します（Seedream 5.5 Spicy / Wan 3.0 Spicy 向け）。
+                    </div>
+                  )}
+                </div>
+
+                {/* 解析モデル */}
+                <div style={{ marginTop: 12 }}>
+                  <label htmlFor="analyze-model-select" style={{ ...sectionLabelStyle, display: "block" }}>解析モデル</label>
+                  <select
+                    id="analyze-model-select"
+                    value={analyzeModelId}
+                    onChange={e => setAnalyzeModelId(e.target.value)}
+                    style={{
+                      width: "100%",
+                      maxWidth: "100%",
+                      boxSizing: "border-box",
+                      padding: "10px 12px",
+                      borderRadius: 8,
+                      background: "#e4ded2",
+                      border: "1px solid #a89e8e",
+                      color: "#111",
+                      fontSize: 16,
+                    }}
+                  >
+                    {ANALYZE_MODELS.map(model => {
+                      const available = isAnalyzeModelAvailable(model, analyzeMode);
+                      return (
+                        <option key={model.id} value={model.id} disabled={!available}>
+                          {model.label}・{analyzeCreditsLabel(model.credits)}{!available ? "（Spicy解析は Siray モデル専用）" : ""}
+                        </option>
+                      );
+                    })}
+                  </select>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 6, fontSize: 11, color: "#5a5248" }}>
+                    <span style={{ padding: "2px 8px", borderRadius: 999, background: "rgba(0,0,0,0.08)" }}>
+                      {getAnalyzeModel(analyzeModelId)?.provider === "siray" ? "Siray" : "fal"}
+                    </span>
+                    <span style={{ padding: "2px 8px", borderRadius: 999, background: "rgba(201,168,76,0.25)" }}>
+                      消費: {analyzeCreditsLabel(getAnalyzeModel(analyzeModelId)?.credits ?? 0)}
+                    </span>
+                    {analyzeMode === "spicy" && <span style={{ alignSelf: "center" }}>Spicy解析は Siray モデル専用</span>}
+                  </div>
+                </div>
                 <button
                   onClick={() => void submitAnalyze()}
                   disabled={!analyzeFile || analyzeLoading}
                   style={{ ...actionButtonStyle, width: "100%", marginTop: 12, opacity: !analyzeFile || analyzeLoading ? 0.5 : 1, cursor: !analyzeFile || analyzeLoading ? "not-allowed" : "pointer" }}
                 >
-                  {analyzeLoading ? "解析中..." : "① プロンプトを生成"}
+                  {analyzeLoading
+                    ? "解析中..."
+                    : `① プロンプトを生成（${analyzeCreditsLabel(getAnalyzeModel(analyzeModelId)?.credits ?? 0)}）`}
                 </button>
               </DropZone>
 

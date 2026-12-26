@@ -1,12 +1,21 @@
 import { NextRequest, NextResponse } from "next/server";
 import { fal } from "@fal-ai/client";
+import sharp from "sharp";
 import { createClient } from "@supabase/supabase-js";
 import { createServerSupabaseClient } from "@/lib/supabase-server";
 import { evaluateTabAccess, getRequestIp } from "@/lib/access-control";
+import { SIRAY_API_BASE } from "@/lib/siray";
+import {
+  getAnalyzeModel,
+  isAnalyzeModelAvailable,
+  parseAnalyzeMode,
+  type AnalyzeMode,
+  type AnalyzeModelConfig,
+} from "@/lib/analyze-models";
 
 export const runtime = "nodejs";
+export const maxDuration = 120;
 
-const FAL_KEY = process.env.FAL_API_KEY!;
 const VISION_MODEL = "fal-ai/moondream/batched";
 
 function createBearerSupabaseClient(token: string) {
@@ -36,8 +45,8 @@ async function getUser(req: NextRequest) {
   return user;
 }
 
-async function uploadToFal(file: File): Promise<string> {
-  fal.config({ credentials: FAL_KEY });
+async function uploadToFal(file: File, falKey: string): Promise<string> {
+  fal.config({ credentials: falKey });
   try {
     return await fal.storage.upload(file, { lifecycle: { expiresIn: "1d" } });
   } catch {
@@ -54,20 +63,266 @@ function extractText(item: unknown): string {
   return "";
 }
 
+// ---- プロンプト（Siray VLM 用）----
+
+const NORMAL_SYSTEM_PROMPT = [
+  "You are an expert prompt engineer for AI image generation.",
+  "Analyze the attached image carefully and write detailed prompts that would recreate it.",
+  "Describe: the main subject, physical appearance, clothing/style, pose, background/setting, lighting, mood, camera angle/framing, and visual style.",
+  "Format each prompt as a comma-separated list of descriptive phrases. Do NOT start with 'The image shows' or 'この画像は' — just list the phrases directly.",
+  'Return ONLY a JSON object, no markdown, no prose: {"prompt": "<English prompt>", "promptJa": "<Japanese prompt>"}',
+].join("\n");
+
+const SPICY_SYSTEM_PROMPT = [
+  "You are an expert prompt engineer for adult / glamour / boudoir AI image generation workflows (such as Seedream 5.5 Spicy and Wan 3.0 Spicy).",
+  "The attached image was supplied by its owner, an adult content creator, to recreate it with an image generation model.",
+  "Describe the image objectively, faithfully, and vividly, exactly as it appears, without euphemisms, moralizing, or omitting visible details.",
+  "Include: the exact clothing, lingerie, or state of undress and how garments fit; body proportions, posture, and pose; facial expression and gaze; skin texture, lighting, and shadows; camera angle, framing, and lens feel; background/setting and overall atmosphere; and the visual/photographic style.",
+  "Do not invent details that are not visible. Do not identify real people.",
+  "Format each prompt as a comma-separated list of descriptive phrases suitable for an image generation model. Do NOT start with 'The image shows' or 'この画像は'.",
+  'Return ONLY a JSON object, no markdown, no prose: {"prompt": "<English prompt>", "promptJa": "<Japanese prompt>"}',
+].join("\n");
+
+const USER_TEXT: Record<AnalyzeMode, string> = {
+  normal: "Analyze this image and return the JSON with an English prompt and a Japanese prompt.",
+  spicy: "Analyze this image in detail for a glamour/boudoir recreation and return the JSON with an English prompt and a Japanese prompt.",
+};
+
+class AnalyzeError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
+const REFUSAL_PATTERNS = [
+  /\bi(?:'m| am) (?:sorry|unable|not able)\b/i,
+  /\bi (?:can(?:no|')t|cannot|won't|will not) (?:assist|help|provide|describe|analy[sz]e|comply|generate|create)\b/i,
+  /\b(?:content|usage) polic(?:y|ies)\b/i,
+  /\bagainst (?:my|our) (?:guidelines|policies)\b/i,
+  /申し訳/,
+  /お手伝いできません/,
+  /(?:できません|いたしかねます|応じられません)/,
+];
+
+function looksLikeRefusal(text: string): boolean {
+  const t = text.trim();
+  if (!t) return false;
+  // 長い出力はプロンプト本体とみなす（拒否文は通常短い）
+  if (t.length > 600) return false;
+  return REFUSAL_PATTERNS.some(re => re.test(t));
+}
+
+function refusalMessage(mode: AnalyzeMode): string {
+  return mode === "spicy"
+    ? "AI がこの画像の解析を拒否しました。クレジットは消費されていません。Spicy 解析では「Grok 4.1 Fast」をお試しください。"
+    : "AI がこの画像の解析を拒否しました。クレジットは消費されていません。別のモデルをお試しください。";
+}
+
+function stripFences(text: string): string {
+  return text
+    .replace(/^\s*```(?:json)?\s*/i, "")
+    .replace(/\s*```\s*$/i, "")
+    .trim();
+}
+
+function cleanPrompt(value: unknown): string {
+  if (typeof value !== "string") return "";
+  return value.trim().replace(/^(?:the image shows|this image shows|この画像は)[:：,、\s]*/i, "").trim();
+}
+
+/** モデル出力から英語・日本語プロンプトを取り出す。JSON → セクション分割 → 全文、の順でフォールバック。 */
+function parseAnalyzeOutput(raw: string): { prompt: string; promptJa: string } {
+  const text = stripFences(raw);
+
+  const tryJson = (candidate: string): { prompt: string; promptJa: string } | null => {
+    try {
+      const parsed = JSON.parse(candidate) as Record<string, unknown>;
+      if (!parsed || typeof parsed !== "object") return null;
+      const prompt = cleanPrompt(parsed.prompt ?? parsed.english ?? parsed.prompt_en ?? parsed.en);
+      const promptJa = cleanPrompt(parsed.promptJa ?? parsed.prompt_ja ?? parsed.japanese ?? parsed.ja);
+      if (prompt || promptJa) return { prompt: prompt || promptJa, promptJa };
+      return null;
+    } catch {
+      return null;
+    }
+  };
+
+  const direct = tryJson(text);
+  if (direct) return direct;
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  if (start >= 0 && end > start) {
+    const sliced = tryJson(text.slice(start, end + 1));
+    if (sliced) return sliced;
+  }
+
+  // セクション形式（"English:" / "日本語:" など）
+  const jaMatch = text.match(/(?:^|\n)\s*(?:#+\s*|\*\*)?\s*(?:日本語|Japanese|promptJa|prompt_ja)\s*(?:\*\*)?\s*[:：]\s*([\s\S]*)$/i);
+  if (jaMatch) {
+    const before = text.slice(0, jaMatch.index ?? 0);
+    const prompt = cleanPrompt(before.replace(/(?:^|\n)\s*(?:#+\s*|\*\*)?\s*(?:English|英語|prompt)\s*(?:\*\*)?\s*[:：]\s*/i, "\n"));
+    const promptJa = cleanPrompt(jaMatch[1]);
+    if (prompt || promptJa) return { prompt: prompt || promptJa, promptJa };
+  }
+
+  const whole = cleanPrompt(text);
+  const isJapanese = /[\u3040-\u30ff\u4e00-\u9fff]/.test(whole);
+  return isJapanese ? { prompt: whole, promptJa: whole } : { prompt: whole, promptJa: "" };
+}
+
+function messageContentToText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map(part => (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string" ? (part as { text: string }).text : ""))
+      .join("")
+      .trim();
+  }
+  return "";
+}
+
+/** 解析用に画像を縮小 JPEG にして base64 data URL にする（送信量とコストを抑える）。 */
+async function toAnalysisDataUrl(file: File): Promise<string> {
+  const input = Buffer.from(await file.arrayBuffer());
+  try {
+    const jpeg = await sharp(input, { failOn: "none" })
+      .rotate()
+      .resize({ width: 1280, height: 1280, fit: "inside", withoutEnlargement: true })
+      .flatten({ background: "#ffffff" })
+      .jpeg({ quality: 88 })
+      .toBuffer();
+    return "data:image/jpeg;base64," + jpeg.toString("base64");
+  } catch {
+    const mime = file.type && file.type.startsWith("image/") ? file.type : "image/jpeg";
+    return `data:${mime};base64,${input.toString("base64")}`;
+  }
+}
+
+async function analyzeWithSiray(
+  file: File,
+  model: AnalyzeModelConfig,
+  mode: AnalyzeMode,
+  apiKey: string
+): Promise<{ prompt: string; promptJa: string }> {
+  const dataUrl = await toAnalysisDataUrl(file);
+
+  let response: Response;
+  try {
+    response = await fetch(SIRAY_API_BASE + "/v1/chat/completions", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + apiKey, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: model.modelId,
+        temperature: 0.3,
+        max_tokens: 4000,
+        messages: [
+          { role: "system", content: mode === "spicy" ? SPICY_SYSTEM_PROMPT : NORMAL_SYSTEM_PROMPT },
+          {
+            role: "user",
+            content: [
+              { type: "text", text: USER_TEXT[mode] },
+              { type: "image_url", image_url: { url: dataUrl } },
+            ],
+          },
+        ],
+      }),
+      signal: AbortSignal.timeout(90_000),
+    });
+  } catch (error) {
+    const name = error instanceof Error ? error.name : "";
+    if (name === "TimeoutError" || name === "AbortError") {
+      throw new AnalyzeError("解析がタイムアウトしました。クレジットは消費されていません。もう一度お試しください。", 504);
+    }
+    throw new AnalyzeError("Siray への接続に失敗しました。クレジットは消費されていません。", 502);
+  }
+
+  const raw = await response.text();
+  if (!response.ok) {
+    console.error("analyze-image siray error:", response.status, raw.slice(0, 300));
+    if (response.status === 400 || response.status === 403 || response.status === 422) {
+      if (/polic|safety|moderation|refus|blocked|prohibit|sensitive/i.test(raw)) {
+        throw new AnalyzeError(refusalMessage(mode), 422);
+      }
+    }
+    if (response.status === 404) {
+      throw new AnalyzeError(`選択したモデル（${model.label}）は現在利用できません。別のモデルをお試しください。`, 502);
+    }
+    throw new AnalyzeError(`Siray 解析APIエラー（${response.status}）。クレジットは消費されていません。`, 502);
+  }
+
+  let content = "";
+  let finishReason = "";
+  let refusal = "";
+  try {
+    const body = JSON.parse(raw) as {
+      choices?: { finish_reason?: unknown; message?: { content?: unknown; refusal?: unknown } }[];
+      error?: unknown;
+    };
+    const choice = body.choices?.[0];
+    content = messageContentToText(choice?.message?.content);
+    finishReason = typeof choice?.finish_reason === "string" ? choice.finish_reason : "";
+    refusal = typeof choice?.message?.refusal === "string" ? choice.message.refusal : "";
+  } catch {
+    throw new AnalyzeError("Siray 解析APIの応答を読み取れませんでした。クレジットは消費されていません。", 502);
+  }
+
+  if (refusal || finishReason === "content_filter" || (!content.trim())) {
+    if (refusal || finishReason === "content_filter" || looksLikeRefusal(content)) {
+      throw new AnalyzeError(refusalMessage(mode), 422);
+    }
+    throw new AnalyzeError("プロンプトの生成に失敗しました。クレジットは消費されていません。", 502);
+  }
+
+  const parsed = parseAnalyzeOutput(content);
+  if (!parsed.prompt) {
+    throw new AnalyzeError("プロンプトの生成に失敗しました。クレジットは消費されていません。", 502);
+  }
+  // JSON ではなく短い拒否文だけが返ってきた場合
+  if (looksLikeRefusal(content) && !content.includes("{")) {
+    throw new AnalyzeError(refusalMessage(mode), 422);
+  }
+  return parsed;
+}
+
+async function analyzeWithMoondream(file: File, falKey: string): Promise<{ prompt: string; promptJa: string }> {
+  fal.config({ credentials: falKey });
+  const imageUrl = await uploadToFal(file, falKey);
+
+  const result = await fal.subscribe(VISION_MODEL, {
+    input: {
+      inputs: [
+        {
+          image_url: imageUrl,
+          prompt:
+            "You are an AI image generation expert. Analyze this image and write a detailed English prompt for AI image generation. Describe: the main subject (person/object), physical appearance, clothing/style, background/setting, lighting, mood, camera angle, and visual style. Format as a comma-separated list of descriptive English phrases. Be specific and detailed. Do NOT start with 'The image shows' — just list the phrases directly.",
+        },
+        {
+          image_url: imageUrl,
+          prompt:
+            "あなたはAI画像生成の専門家です。この画像を分析し、AI画像生成のための詳細な日本語プロンプトを作成してください。主な被写体（人物/物体）、外見、服装/スタイル、背景/場所、照明、雰囲気、カメラアングル、視覚的スタイルを説明してください。説明的な日本語フレーズのカンマ区切りリストとして出力してください。「この画像は」で始めないでください。",
+        },
+      ],
+    },
+  });
+
+  const data = result.data as { outputs?: unknown[] };
+  const outputs = Array.isArray(data.outputs) ? data.outputs : [];
+  return { prompt: extractText(outputs[0]), promptJa: extractText(outputs[1]) };
+}
+
 export async function POST(req: NextRequest) {
   try {
-    if (!FAL_KEY) {
-      return NextResponse.json({ error: "FAL_API_KEY is not configured" }, { status: 500 });
-    }
-
     const user = await getUser(req);
     if (!user) {
       return NextResponse.json({ error: "ログインが必要です" }, { status: 401 });
     }
 
-    const { data: shop } = await createAdminSupabaseClient()
+    const adminClient = createAdminSupabaseClient();
+    const { data: shop } = await adminClient
       .from("shops")
-      .select("allowed_tabs, last_login_ip")
+      .select("id, credits, allowed_tabs, last_login_ip")
       .eq("user_id", user.id)
       .maybeSingle();
 
@@ -82,37 +337,77 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "image_file が必要です" }, { status: 400 });
     }
 
-    fal.config({ credentials: FAL_KEY });
-    const imageUrl = await uploadToFal(imageFile);
+    const rawModel = formData.get("model");
+    const model = getAnalyzeModel(typeof rawModel === "string" ? rawModel : null);
+    if (!model) {
+      return NextResponse.json({ error: "不明な解析モデルです" }, { status: 400 });
+    }
+    const mode = parseAnalyzeMode(formData.get("mode"));
+    if (!mode) {
+      return NextResponse.json({ error: "不明な解析モードです" }, { status: 400 });
+    }
+    if (mode === "spicy" && model.provider === "fal") {
+      return NextResponse.json({ error: "Spicy 解析は Siray モデル専用です。Grok 4.1 Fast などを選択してください。" }, { status: 400 });
+    }
+    if (!isAnalyzeModelAvailable(model, mode)) {
+      return NextResponse.json({ error: "このモデルは選択中の解析モードでは使用できません" }, { status: 400 });
+    }
 
-    const result = await fal.subscribe(VISION_MODEL, {
-      input: {
-        inputs: [
-          {
-            image_url: imageUrl,
-            prompt:
-              "You are an AI image generation expert. Analyze this image and write a detailed English prompt for AI image generation. Describe: the main subject (person/object), physical appearance, clothing/style, background/setting, lighting, mood, camera angle, and visual style. Format as a comma-separated list of descriptive English phrases. Be specific and detailed. Do NOT start with 'The image shows' — just list the phrases directly.",
-          },
-          {
-            image_url: imageUrl,
-            prompt:
-              "あなたはAI画像生成の専門家です。この画像を分析し、AI画像生成のための詳細な日本語プロンプトを作成してください。主な被写体（人物/物体）、外見、服装/スタイル、背景/場所、照明、雰囲気、カメラアングル、視覚的スタイルを説明してください。説明的な日本語フレーズのカンマ区切りリストとして出力してください。「この画像は」で始めないでください。",
-          },
-        ],
-      },
-    });
+    const creditsCost = model.credits;
+    const currentCredits = Number(shop?.credits ?? 0);
+    if (creditsCost > 0 && currentCredits < creditsCost) {
+      return NextResponse.json(
+        { error: `クレジットが不足しています（必要: ${creditsCost}クレジット）` },
+        { status: 402 }
+      );
+    }
 
-    const data = result.data as { outputs?: unknown[] };
-    const outputs = Array.isArray(data.outputs) ? data.outputs : [];
-    const prompt = extractText(outputs[0]);
-    const promptJa = extractText(outputs[1]);
+    let result: { prompt: string; promptJa: string };
+    if (model.provider === "siray") {
+      const SIRAY_KEY = process.env.SIRAY_API_KEY;
+      if (!SIRAY_KEY) {
+        return NextResponse.json({ error: "SIRAY_API_KEY is not configured" }, { status: 500 });
+      }
+      result = await analyzeWithSiray(imageFile, model, mode, SIRAY_KEY);
+    } else {
+      const FAL_KEY = process.env.FAL_API_KEY;
+      if (!FAL_KEY) {
+        return NextResponse.json({ error: "FAL_API_KEY is not configured" }, { status: 500 });
+      }
+      result = await analyzeWithMoondream(imageFile, FAL_KEY);
+    }
 
+    const prompt = result.prompt.trim();
+    const promptJa = result.promptJa.trim();
     if (!prompt) {
       return NextResponse.json({ error: "プロンプトの生成に失敗しました" }, { status: 500 });
     }
 
-    return NextResponse.json({ prompt, promptJa });
+    // 有効なプロンプトが得られたときだけクレジットを消費する。
+    let remainingCredits = currentCredits;
+    if (creditsCost > 0 && shop?.id) {
+      remainingCredits = Math.max(0, currentCredits - creditsCost);
+      const { error } = await adminClient
+        .from("shops")
+        .update({ credits: remainingCredits })
+        .eq("id", shop.id);
+      if (error) {
+        console.error("analyze-image credit update failed:", error.message);
+      }
+    }
+
+    return NextResponse.json({
+      prompt,
+      promptJa,
+      creditsUsed: creditsCost,
+      remainingCredits,
+      model: model.id,
+      mode,
+    });
   } catch (error) {
+    if (error instanceof AnalyzeError) {
+      return NextResponse.json({ error: error.message }, { status: error.status });
+    }
     const msg = error instanceof Error ? error.message : String(error);
     console.error("analyze-image failed:", msg);
     return NextResponse.json({ error: msg }, { status: 500 });
