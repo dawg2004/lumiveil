@@ -45,9 +45,10 @@ type ApiBalance = {
   note?: string;
 };
 
-const API_BALANCE_PROVIDERS: { id: string; label: string }[] = [
-  { id: "siray", label: "Siray" },
-  { id: "fal", label: "fal" },
+const API_BALANCE_PROVIDERS: { id: string; label: string; topUpUrl: string }[] = [
+  // Siray コンソールの「Top up」ボタンと同じ遷移先（Billing > Payments）
+  { id: "siray", label: "Siray", topUpUrl: "https://console.siray.ai/payments" },
+  { id: "fal", label: "fal", topUpUrl: "https://fal.ai/dashboard/billing" },
 ];
 
 type DraftMap = Record<string, {
@@ -389,15 +390,26 @@ export default function AdminAccountsPage() {
             return (
               <div key={provider.id} style={panelStyle} title={!ok && reason ? reason : undefined}>
                 <div style={metricLabelStyle}>{provider.label} 残高</div>
-                {apiBalancesLoading ? (
-                  <div style={{ ...metricValueStyle, color: "#6a6258", fontSize: 18 }}>取得中...</div>
-                ) : ok ? (
-                  <div style={metricValueStyle}>
-                    {symbol}{(item!.balance as number).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                  </div>
-                ) : (
-                  <div style={{ ...metricValueStyle, color: "#8a4a3a", fontSize: 18 }}>取得できません</div>
-                )}
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                  {apiBalancesLoading ? (
+                    <div style={{ ...metricValueStyle, color: "#6a6258", fontSize: 18 }}>取得中...</div>
+                  ) : ok ? (
+                    <div style={metricValueStyle}>
+                      {symbol}{(item!.balance as number).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                    </div>
+                  ) : (
+                    <div style={{ ...metricValueStyle, color: "#8a4a3a", fontSize: 18 }}>取得できません</div>
+                  )}
+                  <a
+                    href={provider.topUpUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    aria-label={`${provider.label} の残高をチャージ（新しいタブで開く）`}
+                    style={topUpLinkStyle}
+                  >
+                    残高チャージ ↗
+                  </a>
+                </div>
                 {!apiBalancesLoading && ok && item?.note ? (
                   <div style={{ color: "#6a6258", fontSize: 11, marginTop: 4 }}>{item.note}</div>
                 ) : null}
@@ -675,6 +687,21 @@ const panelStyle = {
   padding: 14,
   border: "1px solid #9f9686",
   color: "#171717",
+};
+
+const topUpLinkStyle = {
+  padding: "3px 8px",
+  borderRadius: 6,
+  background: "#0d2e1e",
+  border: "1px solid #2a7a4a",
+  color: "#6ee7a0",
+  fontWeight: 600,
+  fontSize: 11,
+  lineHeight: 1.4,
+  cursor: "pointer",
+  textDecoration: "none",
+  whiteSpace: "nowrap" as const,
+  flexShrink: 0,
 };
 
 const falLinkStyle = {
