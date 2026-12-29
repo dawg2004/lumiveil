@@ -1,10 +1,27 @@
 'use client'
 
-import { Suspense, useEffect, useState } from 'react'
+import { Suspense, useEffect, useState, type FormEvent } from 'react'
 import { createClient } from '@/lib/supabase'
 import { useRouter, useSearchParams } from 'next/navigation'
 
 type Mode = 'login' | 'signup' | 'reset'
+
+const SAVED_EMAIL_KEY = 'lumiveil_saved_email'
+const SAVE_LOGIN_KEY = 'lumiveil_save_login'
+
+// ブラウザ／iCloudキーチェーン等のパスワードマネージャーに保存を依頼する（対応ブラウザのみ）
+async function offerPasswordSave(email: string, password: string) {
+  try {
+    const w = window as unknown as {
+      PasswordCredential?: new (data: { id: string; password: string; name?: string }) => Credential
+    }
+    if (typeof w.PasswordCredential === 'function' && navigator.credentials?.store) {
+      await navigator.credentials.store(new w.PasswordCredential({ id: email, password, name: email }))
+    }
+  } catch {
+    // 非対応・拒否されてもログイン処理には影響させない
+  }
+}
 
 const linkStyle = {
   background: 'none',
@@ -32,6 +49,7 @@ function AuthFormInner({ initialMode }: { initialMode: 'login' | 'signup' }) {
   const [message, setMessage] = useState('')
   const [isError, setIsError] = useState(false)
   const [loading, setLoading] = useState(false)
+  const [saveLogin, setSaveLogin] = useState(false)
   const router = useRouter()
   const searchParams = useSearchParams()
   const supabase = createClient()
@@ -44,23 +62,63 @@ function AuthFormInner({ initialMode }: { initialMode: 'login' | 'signup' }) {
     }
   }, [searchParams])
 
-  const handleSubmit = async () => {
+  // 保存済みのメールアドレスを復元（パスワードはアプリ側では保存しない）
+  useEffect(() => {
+    if (initialMode !== 'login') return
+    try {
+      const saved = localStorage.getItem(SAVED_EMAIL_KEY)
+      const flag = localStorage.getItem(SAVE_LOGIN_KEY)
+      if (saved) {
+        setEmail(current => current || saved)
+        setSaveLogin(true)
+      } else if (flag === '1') {
+        setSaveLogin(true)
+      }
+    } catch {
+      // localStorage が使えない環境では何もしない
+    }
+  }, [initialMode])
+
+  const handleSaveLoginChange = (checked: boolean) => {
+    setSaveLogin(checked)
+    try {
+      localStorage.setItem(SAVE_LOGIN_KEY, checked ? '1' : '0')
+      if (!checked) localStorage.removeItem(SAVED_EMAIL_KEY)
+    } catch {
+      // ignore
+    }
+  }
+
+  const handleSubmit = async (form?: HTMLFormElement | null) => {
+    // パスワードマネージャーの自動入力は onChange を発火しないことがあるため、フォームの値を優先する
+    let loginEmail = email
+    let loginPassword = password
+    if (form) {
+      const fd = new FormData(form)
+      const fe = fd.get('email')
+      const fp = fd.get('password')
+      if (typeof fe === 'string' && fe) loginEmail = fe
+      if (typeof fp === 'string' && fp) loginPassword = fp
+      if (loginEmail !== email) setEmail(loginEmail)
+      if (loginPassword !== password) setPassword(loginPassword)
+    }
+
     setLoading(true)
     setMessage('')
     setIsError(false)
 
     if (mode === 'signup') {
-      const { error } = await supabase.auth.signUp({ email, password })
+      const { error } = await supabase.auth.signUp({ email: loginEmail, password: loginPassword })
       if (error) { setIsError(true); setMessage(error.message) }
       else setMessage('確認メールを送信しました。メールをご確認ください。')
     } else if (mode === 'reset') {
-      const { error } = await supabase.auth.resetPasswordForEmail(email, {
+      const { error } = await supabase.auth.resetPasswordForEmail(loginEmail, {
         redirectTo: `${window.location.origin}/reset-password`,
       })
       if (error) { setIsError(true); setMessage(error.message) }
       else setMessage('パスワードリセット用のメールを送信しました。メールをご確認ください。')
     } else {
-      const { data, error } = await supabase.auth.signInWithPassword({ email, password })
+      const { data, error } = await supabase.auth.signInWithPassword({ email: loginEmail, password: loginPassword })
       if (error) { setIsError(true); setMessage(error.message) }
       else {
         const token = data.session?.access_token
@@ -71,6 +129,18 @@ function AuthFormInner({ initialMode }: { initialMode: 'login' | 'signup' }) {
             // 端末登録に失敗してもログイン自体はブロックしない
           }
         }
+        try {
+          if (saveLogin) {
+            localStorage.setItem(SAVED_EMAIL_KEY, loginEmail)
+            localStorage.setItem(SAVE_LOGIN_KEY, '1')
+          } else {
+            localStorage.removeItem(SAVED_EMAIL_KEY)
+            localStorage.setItem(SAVE_LOGIN_KEY, '0')
+          }
+        } catch {
+          // ignore
+        }
+        if (saveLogin) await offerPasswordSave(loginEmail, loginPassword)
         router.push('/')
       }
     }
@@ -105,13 +175,21 @@ function AuthFormInner({ initialMode }: { initialMode: 'login' | 'signup' }) {
           <div style={{ color: '#64748b', fontSize: '14px' }}>{title}</div>
         </div>
 
+        <form
+          onSubmit={(e: FormEvent<HTMLFormElement>) => { e.preventDefault(); void handleSubmit(e.currentTarget) }}
+          method="post"
+        >
         <div style={{ marginBottom: '16px' }}>
           <input
             type="email"
+            name="email"
+            id="email"
+            autoComplete="username"
+            autoCapitalize="none"
+            spellCheck={false}
             placeholder="メールアドレス"
             value={email}
             onChange={e => setEmail(e.target.value)}
-            onKeyDown={e => { if (e.key === 'Enter') void handleSubmit() }}
             style={{
               width: '100%',
               padding: '12px 16px',
@@ -129,10 +207,12 @@ function AuthFormInner({ initialMode }: { initialMode: 'login' | 'signup' }) {
           <div style={{ marginBottom: '24px', position: 'relative' }}>
             <input
               type={showPassword ? 'text' : 'password'}
+              name="password"
+              id="password"
+              autoComplete={mode === 'signup' ? 'new-password' : 'current-password'}
               placeholder="パスワード"
               value={password}
               onChange={e => setPassword(e.target.value)}
-              onKeyDown={e => { if (e.key === 'Enter') void handleSubmit() }}
               style={{
                 width: '100%',
                 padding: '12px 76px 12px 16px',
@@ -169,6 +249,30 @@ function AuthFormInner({ initialMode }: { initialMode: 'login' | 'signup' }) {
           </div>
         )}
 
+        {mode === 'login' && (
+          <label
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '8px',
+              marginTop: '-12px',
+              marginBottom: '20px',
+              color: '#cbd5e1',
+              fontSize: '13px',
+              cursor: 'pointer',
+              userSelect: 'none',
+            }}
+          >
+            <input
+              type="checkbox"
+              checked={saveLogin}
+              onChange={e => handleSaveLoginChange(e.target.checked)}
+              style={{ width: '16px', height: '16px', accentColor: '#c9a84c', cursor: 'pointer', margin: 0 }}
+            />
+            メールアドレスとパスワードを保存
+          </label>
+        )}
+
         {message && (
           <div style={{ color: isError ? '#f87171' : '#6ee7a0', fontSize: '13px', marginBottom: '16px', textAlign: 'center' }}>
             {message}
@@ -176,7 +280,7 @@ function AuthFormInner({ initialMode }: { initialMode: 'login' | 'signup' }) {
         )}
 
         <button
-          onClick={() => void handleSubmit()}
+          type="submit"
           disabled={loading}
           style={{
             width: '100%',
@@ -193,6 +297,7 @@ function AuthFormInner({ initialMode }: { initialMode: 'login' | 'signup' }) {
         >
           {loading ? '処理中...' : mode === 'signup' ? 'アカウント作成' : mode === 'reset' ? 'リセットメール送信' : 'ログイン'}
         </button>
+        </form>
 
         <div style={{ textAlign: 'center', marginTop: '16px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
           {mode === 'login' && (
