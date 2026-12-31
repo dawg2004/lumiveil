@@ -53,7 +53,30 @@ async function fetchSirayBalance(): Promise<ProviderBalance> {
       cache: "no-store",
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
-    if (!res.ok) return { ...base, reason: `Siray API エラー (${res.status})` };
+    if (!res.ok) {
+      // Siray のエラー本文（例: {"code":403,"message":"API key is disabled"}）を読み、原因が分かる表示にする。キーは含めない。
+      let sirayMessage = "";
+      try {
+        const errJson = (await res.json()) as { message?: unknown };
+        if (typeof errJson.message === "string") sirayMessage = errJson.message.slice(0, 120);
+      } catch {
+        // JSON でない応答はステータスだけで表示する
+      }
+      if (res.status === 403 && /disabled|expired/i.test(sirayMessage)) {
+        return {
+          ...base,
+          reason:
+            "Siray 側でこの API キーが無効または期限切れと判定されています（API key is disabled）。Siray コンソールの API Keys でキーの状態を確認し、必要なら新しいキーを発行して Vercel の SIRAY_API_KEY を更新してください",
+        };
+      }
+      if (res.status === 401) {
+        return {
+          ...base,
+          reason: `Siray の認証に失敗しました (401${sirayMessage ? `: ${sirayMessage}` : ""})。Vercel の SIRAY_API_KEY を確認してください`,
+        };
+      }
+      return { ...base, reason: `Siray API エラー (${res.status}${sirayMessage ? `: ${sirayMessage}` : ""})` };
+    }
 
     const json = (await res.json()) as {
       code?: number | string;
